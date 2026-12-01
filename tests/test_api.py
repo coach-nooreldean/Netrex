@@ -2889,6 +2889,35 @@ def test_bundle_recharges_api_crud_and_dashboard(client):
     assert not any(p["id"] == p2["id"] for p in r_list2.json())
 
 
+def test_recharge_pack_does_not_double_subtract_usage(client):
+    c, db, svc = client
+    _login(c)
+
+    # Set base bundle = 10 GB and add a 50 GB general pack -> 60 GB effective total
+    assert c.post("/api/bundle", json={"total_gb": 10.0, "reset_day": 1}).status_code == 200
+    r_user = c.post("/api/users", json={"name": "AutoMember", "quota_mode": "auto"})
+    assert r_user.status_code == 201
+    uid = r_user.json()["id"]
+    assert c.post("/api/devices", json={"mac": "02:aa:bb:cc:dd:ee", "name": "AutoPhone", "user_id": uid}).status_code == 201
+    assert c.post("/api/bundle/recharges", json={"gb": 50.0, "target_type": "all"}).status_code == 201
+
+    # Record 15 GB usage on AutoMember -> 5 GB drawn from the 50 GB general pack
+    r_spoof = c.post("/api/admin/spoof-consumption", json={"user_id": uid, "mode": "set", "gb": 15.0})
+    assert r_spoof.status_code == 200, r_spoof.text
+
+    # Dashboard & /api/bundle must keep total_gb = 60.0 and remaining_gb = 45.0 (1 GB used = 1 GB remaining)
+    dash = c.get("/api/dashboard").json()
+    assert dash["bundle"]["base_total_gb"] == 10.0
+    assert dash["bundle"]["total_gb"] == pytest.approx(60.0)
+    assert dash["bundle"]["used_gb"] == pytest.approx(15.0, abs=0.05)
+    assert dash["bundle"]["remaining_gb"] == pytest.approx(45.0, abs=0.05)
+
+    bnd = c.get("/api/bundle").json()
+    assert bnd["total_gb"] == pytest.approx(60.0)
+    assert bnd["recharges"][0]["used_gb"] == pytest.approx(5.0, abs=0.05)
+    assert bnd["recharges"][0]["remaining_gb"] == pytest.approx(45.0, abs=0.05)
+
+
 
 
 

@@ -207,6 +207,19 @@ class QuotaService:
 
     # -- budget ---------------------------------------------------------------
 
+    @staticmethod
+    def general_recharge_gb(packs: list[_db.RechargePack], now_ts: float) -> float:
+        """Total GB capacity contributed by active, unexpired general packs.
+
+        Uses ``p.gb`` (full pack capacity in the current period) rather than
+        ``p.remaining_gb`` so pack usage inside ``total_used`` is never
+        subtracted twice when computing effective bundle totals or allowances.
+        """
+        return sum(
+            p.gb for p in packs
+            if p.active and p.target_type == "all" and p.expires_at > now_ts
+        )
+
     async def compute_allowances(self) -> dict[int, float]:
         """Compute per-USER allowances using the hybrid model above.
 
@@ -223,7 +236,7 @@ class QuotaService:
         # General active recharges expand the available pool for auto users
         now_ts = self._now().timestamp()
         packs = await self.db.list_recharges(active_only=True)
-        gen_extra = sum(p.remaining_gb for p in packs if p.target_type == "all" and p.expires_at > now_ts)
+        gen_extra = self.general_recharge_gb(packs, now_ts)
         bundle = await self.db.get_bundle()
         effective_bundle_gb = bundle.total_gb + gen_extra
         remaining = max(0.0, effective_bundle_gb - fixed_total)
@@ -241,7 +254,7 @@ class QuotaService:
             else:
                 base = auto_share
             # Dedicated user booster packs:
-            user_extra = sum(p.remaining_gb for p in packs
+            user_extra = sum(p.gb for p in packs
                              if p.target_type == "user" and p.target_id == u.id and p.expires_at > now_ts)
             allowances[u.id] = round(base + (u.topup_gb or 0.0) + user_extra, 3)
         return allowances

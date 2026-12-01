@@ -689,7 +689,7 @@ def create_app(
         live = holder.get()
         now_ts = service._now().timestamp()
         packs = await database.list_recharges(active_only=False)
-        gen_extra = sum(p.remaining_gb for p in packs if p.active and p.target_type == "all" and p.expires_at > now_ts)
+        gen_extra = service.general_recharge_gb(packs, now_ts)
         effective_total = round(bundle.total_gb + gen_extra, 3)
         device_booster_ids = {
             p.target_id for p in packs
@@ -3163,7 +3163,7 @@ def create_app(
         b = await database.get_bundle()
         packs = await database.list_recharges(active_only=True)
         now_ts = service._now().timestamp()
-        gen_extra = sum(p.remaining_gb for p in packs if p.target_type == "all" and p.expires_at > now_ts)
+        gen_extra = service.general_recharge_gb(packs, now_ts)
         effective_total = round(b.total_gb + gen_extra, 3)
         return {
             "total_gb": effective_total,
@@ -3218,7 +3218,7 @@ def create_app(
             b = await database.get_bundle()
             packs = await database.list_recharges(active_only=True)
             now_ts = service._now().timestamp()
-            gen_extra = sum(p.remaining_gb for p in packs if p.target_type == "all" and p.expires_at > now_ts)
+            gen_extra = service.general_recharge_gb(packs, now_ts)
             effective_total = round(b.total_gb + gen_extra, 3)
             return {"total_gb": effective_total,
                     "base_total_gb": b.total_gb,
