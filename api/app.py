@@ -1208,13 +1208,54 @@ def create_app(
         page = WEB_DIR / "share.html"
         return FileResponse(str(page))
 
+    def _is_loopback_host(host: str) -> bool:
+        if not host:
+            return False
+        if host.lower() == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(host.strip("[]")).is_loopback
+        except ValueError:
+            return False
+
+    def _share_urls(request: Request) -> tuple[str, str]:
+        """Return ``(lan_host, share_url)`` reachable by other LAN devices."""
+        dhcp_cfg = getattr(getattr(engine, "cfg", None), "dhcp", None)
+        gw = str(getattr(dhcp_cfg, "gateway_ip", "") or "").strip()
+        try:
+            ipaddress.ip_address(gw)
+        except ValueError:
+            gw = ""
+        raw_host = (request.headers.get("host") or request.url.netloc or "").strip()
+        try:
+            req_host = urllib.parse.urlsplit(f"//{raw_host}").hostname or ""
+        except ValueError:
+            req_host = ""
+        lan_host = gw or ("" if _is_loopback_host(req_host) else req_host)
+        target_host = lan_host or req_host
+        if not target_host:
+            return "", ""
+        formatted = f"[{target_host}]" if ":" in target_host else target_host
+        portal_port = int(getattr(engine, "portal_port", 0) or 0)
+        tls_on = bool(getattr(web_cfg, "tls_certfile", "") and getattr(web_cfg, "tls_keyfile", ""))
+        if tls_on and portal_port > 0:
+            return lan_host, f"http://{formatted}:{portal_port}/share"
+        scheme = "https" if tls_on else (request.url.scheme or "http")
+        web_port = int(getattr(web_cfg, "port", 8080) or 8080)
+        default_port = 443 if scheme == "https" else 80
+        port_part = f":{web_port}" if web_port != default_port else ""
+        return lan_host, f"{scheme}://{formatted}{port_part}/share"
+
     @app.get("/api/share/list", dependencies=[Depends(_require_local_share_access)])
     async def list_shared_items(request: Request) -> dict[str, Any]:
         """List active shared files and texts with storage statistics."""
         data = await local_share.list_all()
         host = request.client.host if request.client else ""
+        lan_host, share_url = _share_urls(request)
         data["client_ip"] = host
         data["server_host"] = request.headers.get("host") or request.url.netloc or "router.local"
+        data["lan_host"] = lan_host
+        data["share_url"] = share_url
         return data
 
     @app.exception_handler(ShareLimitExceeded)

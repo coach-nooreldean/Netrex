@@ -1078,7 +1078,7 @@
 
     // QR MODAL
     $("qr-btn").addEventListener("click", () => {
-      const shareUrl = window.location.origin + "/share";
+      const shareUrl = (currentShareData && currentShareData.share_url) || (window.location.origin + "/share");
       $("modal-url-display").textContent = shareUrl;
       const target = $("qr-code-target");
       target.innerHTML = "";

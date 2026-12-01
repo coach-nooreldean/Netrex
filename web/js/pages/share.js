@@ -78,7 +78,7 @@ async function readEntries(items) {
 }
 
 function qrDialog() {
-  const url = `${location.origin}/share`;
+  const url = (sh.data && sh.data.share_url) || `${location.origin}/share`;
   const box = h("div", { style: { background: "#fff", padding: "12px", "border-radius": "12px", width: "224px", height: "224px", margin: "4px auto", display: "grid", "place-items": "center" } });
   const loadQr = window.QRCode ? Promise.resolve() : new Promise((res, rej) => { const s = document.createElement("script"); s.src = "/assets/qrcode.min.js"; s.onload = res; s.onerror = rej; document.head.append(s); });
   loadQr.then(() => new window.QRCode(box, { text: url, width: 200, height: 200, correctLevel: window.QRCode.CorrectLevel.M })).catch(() => {});

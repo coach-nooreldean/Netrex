@@ -30,10 +30,17 @@ PORTAL_PATHS = frozenset({
     "/favicon.ico", "/generate_204", "/gen_204", "/hotspot-detect.html",
     "/connecttest.txt", "/ncsi.txt", "/canonical.html",
 })
+SHARE_PREFIXES = ("/api/share/",)
+SHARE_PATHS = frozenset({"/share", "/css/tokens.css"})
 
 
 def is_portal_path(path: str) -> bool:
     return path in PORTAL_PATHS or path.startswith(PORTAL_PREFIXES)
+
+
+def is_share_path(path: str) -> bool:
+    """Paths used by the zero-install LAN Local Share portal (no secrets)."""
+    return path in SHARE_PATHS or path.startswith(SHARE_PREFIXES)
 
 
 def _is_local(ip: str) -> bool:
@@ -68,10 +75,7 @@ class CaptiveHttpApp:
 
     async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
         kind = scope.get("type")
-        if kind == "websocket":
-            await send({"type": "websocket.close", "code": 1008})
-            return
-        if kind != "http":
+        if kind not in ("http", "websocket"):
             # lifespan: the side server runs with lifespan off; hand anything
             # else (a test harness) to the app unchanged.
             await self._app(scope, receive, send)
@@ -79,7 +83,10 @@ class CaptiveHttpApp:
         client = scope.get("client") or ("", 0)
         ip = str(client[0] or "")
         if not _is_local(ip):
-            await self._plain(send, 403, b"forbidden")
+            if kind == "websocket":
+                await send({"type": "websocket.close", "code": 4403})
+            else:
+                await self._plain(send, 403, b"forbidden")
             return
         path = scope.get("path") or "/"
         pending = False
@@ -87,7 +94,13 @@ class CaptiveHttpApp:
             pending = bool(self._is_pending(ip))
         except Exception:  # noqa: BLE001 — never break the portal on a lookup error
             log.debug("pending-guest lookup failed", exc_info=True)
-        if pending or is_portal_path(path):
+        if kind == "websocket":
+            if not pending and path == "/api/share/live/ws":
+                await self._app(scope, receive, send)
+            else:
+                await send({"type": "websocket.close", "code": 1008})
+            return
+        if pending or is_portal_path(path) or is_share_path(path):
             await self._app(scope, receive, send)
             return
         headers = {k.decode("latin-1").lower(): v.decode("latin-1")

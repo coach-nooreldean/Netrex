@@ -929,3 +929,39 @@ def test_cleanup_removes_abandoned_folder_archive(share_client, monkeypatch):
     assert client.get("/api/share/list").status_code == 200
     assert not (share.storage_dir / folder_id).exists()
     assert client.post("/api/share/folder/finalize", json={"folder_id": folder_id}).status_code == 404
+
+
+def test_share_list_prefers_lan_gateway_share_url_over_loopback(tmp_path):
+    from types import SimpleNamespace
+    from core.config import WebConfig
+
+    loop = asyncio.new_event_loop()
+    database = _db.Database(tmp_path / "lan_share.db")
+    service = QuotaService(database, timezone="Africa/Cairo",
+                           clock=lambda: datetime(2026, 8, 15, 12, 0, tzinfo=TZ))
+    holder = SnapshotHolder()
+    loop.run_until_complete(database.connect())
+    loop.run_until_complete(service.ensure_period())
+    engine = SimpleNamespace(
+        cfg=SimpleNamespace(dhcp=SimpleNamespace(gateway_ip="192.168.2.1")),
+        portal_port=8081,
+    )
+    app = create_app(
+        database=database,
+        service=service,
+        holder=holder,
+        engine=engine,
+        web_config=WebConfig(port=8080, tls_certfile="/tmp/a.crt", tls_keyfile="/tmp/a.key"),
+        local_share_manager=LocalShareManager(tmp_path / "share_data"),
+        waf_config=WafConfig(mode="off"),
+    )
+    try:
+        with TestClient(app, base_url="https://127.0.0.1:8080", client=("127.0.0.1", 50000)) as client:
+            res = client.get("/api/share/list", headers={"host": "127.0.0.1:8080"})
+            assert res.status_code == 200
+            body = res.json()
+            assert body["lan_host"] == "192.168.2.1"
+            assert body["share_url"] == "http://192.168.2.1:8081/share"
+    finally:
+        loop.run_until_complete(database.close())
+        loop.close()

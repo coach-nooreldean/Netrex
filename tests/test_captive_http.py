@@ -180,3 +180,36 @@ def test_nftables_redirects_pending_guests_to_the_side_door():
         eng.portal_port = portal
         eng.start()
         assert f"ip saddr @pending_guests tcp dport 80 redirect to {expected}" in " | ".join(fake.rules)
+
+
+def test_approved_client_can_use_local_share_and_live_ws_over_plain_http(side):
+    from starlette.websockets import WebSocketDisconnect
+    wrapped, _ = side
+    with _client(wrapped, ADMIN) as c:
+        r_page = c.get("/share", follow_redirects=False)
+        assert r_page.status_code == 200
+        assert c.get("/css/tokens.css", follow_redirects=False).status_code == 200
+        assert c.get("/api/share/list", follow_redirects=False).status_code == 200
+        with c.websocket_connect("/api/share/live/ws?name=Phone1") as ws:
+            msg = ws.receive_json()
+            assert msg["type"] == "peers"
+            assert msg["self_ip"] == ADMIN
+        with pytest.raises((WebSocketDisconnect, Exception)):
+            with c.websocket_connect("/ws"):
+                pass
+
+
+def test_pending_guest_and_external_ip_cannot_use_live_share_ws(side):
+    from starlette.websockets import WebSocketDisconnect
+    wrapped, _ = side
+    with _client(wrapped, GUEST) as c:
+        r_share = c.get("/share", follow_redirects=False)
+        assert r_share.status_code == 302
+        assert "/guest/pending" in r_share.headers["location"]
+        with pytest.raises((WebSocketDisconnect, Exception)):
+            with c.websocket_connect("/api/share/live/ws"):
+                pass
+    with _client(wrapped, "8.8.8.8") as c:
+        with pytest.raises((WebSocketDisconnect, Exception)):
+            with c.websocket_connect("/api/share/live/ws"):
+                pass

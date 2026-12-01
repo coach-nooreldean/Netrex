@@ -16,7 +16,13 @@ async function load(ctx, force) {
   dk.loading = true;
   try { dk.data = await api.get("/api/disks"); dk.at = Date.now(); } catch { dk.failAt = Date.now(); } finally { dk.loading = false; ctx.touch(); }
 }
-const host = () => location.hostname || "192.168.2.1";
+const isLoopbackHost = (h0) => !h0 || h0 === "127.0.0.1" || h0 === "localhost" || h0 === "::1";
+const host = () => {
+  const lan = dk.data && dk.data.lan_host;
+  if (lan) return lan;
+  const h0 = location.hostname;
+  return isLoopbackHost(h0) ? "192.168.2.1" : h0;
+};
 const diskName = (d) => d.label || d.model || d.path;
 const suggest = (d) => (diskName(d).replace(/[^A-Za-z0-9_-]+/g, "") || "Disk").slice(0, 32);
 
