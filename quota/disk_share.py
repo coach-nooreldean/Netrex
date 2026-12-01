@@ -363,6 +363,7 @@ class DiskShareManager:
         # before the gateway adds its client address (192.168.2.1), so the
         # first write after the app starts always restarts smbd.
         self._smbd_rebound = False
+        self._smb_service: str | None = None
 
     # ---------------------------------------------------------------- state
     def samba_installed(self) -> bool:
@@ -605,6 +606,23 @@ class DiskShareManager:
         return ""
 
     # --------------------------------------------------------------- samba
+    def _samba_service(self) -> str:
+        """Resolve the systemd unit name (``smbd`` on Debian/Kali, ``smb`` on Arch)."""
+        if self._smb_service is not None:
+            return self._smb_service
+        rc, out = self._run(["systemctl", "list-unit-files", "smbd.service",
+                             "smb.service", "--no-legend"])
+        if rc == 0 and out:
+            names = {line.split()[0] for line in out.splitlines() if line.strip()}
+            if "smbd.service" in names:
+                self._smb_service = "smbd"
+                return self._smb_service
+            if "smb.service" in names:
+                self._smb_service = "smb"
+                return self._smb_service
+        self._smb_service = "smbd"
+        return self._smb_service
+
     def _write_samba(self, shares: list[dict[str, Any]], reload_only: bool = False) -> None:
         if not self.samba_installed():
             return
@@ -625,15 +643,17 @@ class DiskShareManager:
             log.error("could not write the Samba config: %s", exc)
             return
         self._live = list(shares)
+        unit = self._samba_service()
         if shares:
-            self._run(["systemctl", "enable", "--now", "smbd"])
+            self._share_ids()
+            self._run(["systemctl", "enable", "--now", unit])
         if restart:
-            self._run(["systemctl", "restart", "smbd"])
+            self._run(["systemctl", "restart", unit])
             self._smbd_rebound = True
         elif reload_only:
             self._run(["smbcontrol", "smbd", "reload-config"])
         else:
-            self._run(["systemctl", "reload", "smbd"])
+            self._run(["systemctl", "reload", unit])
 
     def _sync_client_files(self, files: dict[str, str]) -> None:
         folder = Path(self.client_dir)
@@ -662,7 +682,7 @@ class DiskShareManager:
 
     # -------------------------------------------------------------- install
     def install_samba(self) -> bool:
-        """Install Samba in the background (Debian/Ubuntu/Kali). False when
+        """Install Samba in the background (apt-get or pacman). False when
         already installed or already installing."""
         with self._lock:
             if self._installing or (self.samba_installed() and self.cifs_installed()):
@@ -674,11 +694,21 @@ class DiskShareManager:
 
     def _install_worker(self) -> None:
         try:
-            rc, out = self._run(["systemd-run", "--unit=quota-samba-install", "--collect",
-                                 "--quiet", "--wait", "--property=Type=oneshot",
-                                 "--property=Environment=DEBIAN_FRONTEND=noninteractive",
-                                 "apt-get", "install", "-y", "--no-install-recommends",
-                                 "samba", "cifs-utils"], timeout=900)
+            if self._which("apt-get"):
+                cmd = ["systemd-run", "--unit=quota-samba-install", "--collect",
+                       "--quiet", "--wait", "--property=Type=oneshot",
+                       "--property=Environment=DEBIAN_FRONTEND=noninteractive",
+                       "apt-get", "install", "-y", "--no-install-recommends",
+                       "samba", "cifs-utils"]
+            elif self._which("pacman"):
+                cmd = ["systemd-run", "--unit=quota-samba-install", "--collect",
+                       "--quiet", "--wait", "--property=Type=oneshot",
+                       "pacman", "-S", "--noconfirm", "--needed",
+                       "samba", "cifs-utils"]
+            else:
+                self._install_error = "unsupported package manager (expected apt-get or pacman)"
+                return
+            rc, out = self._run(cmd, timeout=900)
             if rc != 0:
                 self._install_error = (out or f"exit {rc}")[-300:]
         finally:

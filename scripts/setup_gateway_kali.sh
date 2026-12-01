@@ -594,11 +594,29 @@ fi
 # Restart=), leaving DHCP+DNS dead until a manual start. Wait for the network
 # to be online before starting, like quota-gateway.service does.
 mkdir -p /etc/systemd/system/dnsmasq.service.d
-cat > /etc/systemd/system/dnsmasq.service.d/network-online.conf <<'EOF'
+if grep -qsE '^\s*Before=.*network-online\.target' /usr/lib/systemd/system/dnsmasq.service /lib/systemd/system/dnsmasq.service 2>/dev/null; then
+    # Arch's dnsmasq.service already declares Before=network-online.target, so
+    # adding After=network-online.target creates a systemd ordering cycle that
+    # hangs `systemctl restart dnsmasq`. Order after the active network manager
+    # wait-online unit instead (acyclic, still waits for the static IPs).
+    _nm_wait=""
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then
+        _nm_wait="NetworkManager-wait-online.service"
+    elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-networkd 2>/dev/null; then
+        _nm_wait="systemd-networkd-wait-online.service"
+    fi
+    cat > /etc/systemd/system/dnsmasq.service.d/network-online.conf <<EOF
+[Unit]
+After=NetworkManager.service systemd-networkd.service ${_nm_wait}
+${_nm_wait:+Wants=$_nm_wait}
+EOF
+else
+    cat > /etc/systemd/system/dnsmasq.service.d/network-online.conf <<'EOF'
 [Unit]
 After=network-online.target
 Wants=network-online.target
 EOF
+fi
 systemctl daemon-reload
 # Validate before restarting; `set -e` would abort the whole script on a bad
 # config, but a broken dnsmasq.conf is a warning, not a reason to stop.

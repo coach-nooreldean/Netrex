@@ -567,3 +567,28 @@ def test_first_write_after_start_restarts_samba_even_if_unchanged(tmp_path):
     fresh._run.calls.clear()
     fresh.apply([share])                     # later writes only reload
     assert ["systemctl", "restart", "smbd"] not in fresh._run.calls
+
+
+def test_arch_smb_service_and_pacman_install(tmp_path):
+    class ArchRun(FakeRun):
+        def __call__(self, argv, timeout=None):
+            if argv[:2] == ["systemctl", "list-unit-files"]:
+                self.calls.append(argv)
+                return 0, "smb.service enabled preset\n"
+            return super().__call__(argv, timeout=timeout)
+
+    run = ArchRun()
+    mgr = _mgr(tmp_path, run)
+    share = dict(SHARE, uuid="7A3C55D23C558B6F")
+    mgr.apply([share])
+    assert ["systemctl", "enable", "--now", "smb"] in run.calls
+    assert ["systemctl", "restart", "smb"] in run.calls
+
+    inst_calls = []
+    mgr_pac = ds.DiskShareManager(
+        run_command=lambda argv, timeout=None: (inst_calls.append(argv) or (0, "")),
+        which=lambda b: "/usr/bin/pacman" if b == "pacman" else None,
+    )
+    mgr_pac._install_worker()
+    assert inst_calls and "pacman" in inst_calls[0]
+    assert inst_calls[0][-2:] == ["samba", "cifs-utils"]
