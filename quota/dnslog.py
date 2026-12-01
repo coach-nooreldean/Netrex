@@ -249,6 +249,18 @@ class DnslogTailer:
             except queue.Empty:
                 return out
 
+    def push_query(self, ip: str, domain: str) -> None:
+        """Record one query directly (used by scoped DNS forwarder)."""
+        clean = (domain or "").rstrip(".").lower()
+        if not ip or not clean or _PTR_RE.search(clean):
+            return
+        now = self._now_fn() if self._now_fn else _dt.datetime.now().astimezone()
+        try:
+            self.q.put_nowait(ParsedQuery(minute=now.strftime(MINUTE_FMT),
+                                           ip=ip, domain=clean))
+        except queue.Full:
+            pass
+
     def state_snapshot(self) -> dict[str, object]:
         """The read cursor, for persisting between restarts."""
         return {"inode": self._inode, "offset": self._offset}

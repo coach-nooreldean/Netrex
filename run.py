@@ -62,6 +62,7 @@ from quota.latency_probe import ArpRttProbe
 from quota.netmgr import TopologyManager
 from quota.nftables import NftablesEngine
 from quota.schedule_nft import ScheduleFirewall
+from quota.scoped_dns import ScopedDnsFirewall, ScopedDnsServer
 from quota.tailscale import TailscaleManager
 from quota.upnp import (SETTING_KEY as UPNP_SETTING_KEY, UpnpContext,
                         UpnpManager, normalize_settings as upnp_settings)
@@ -309,6 +310,8 @@ class Gateway:
         #: MAC -> schedules.Cut of the last tick (devices off by schedule)
         self._schedule_cuts: dict = {}
         self.dns_manager: _dns_rules.DnsRuleManager | None = None  # domain filtering
+        self.scoped_dns: ScopedDnsServer | None = None
+        self.scoped_dns_fw: ScopedDnsFirewall | None = None
         #: VPN-share policy routing (quota.vpnshare.VpnShareManager); None
         #: when cfg.vpn_share.enabled is false. Reconciles the client-subnet
         #: routing into the box's tunnel + the engine's gateway-meter
@@ -531,6 +534,32 @@ class Gateway:
             self.shaper = _make_shaper(self.cfg)
         if self.dns_manager is None:
             self.dns_manager = _make_dns_manager(self.cfg)
+        dns_cfg = getattr(self.cfg, "dns_filter", None)
+        if (getattr(dns_cfg, "enabled", True)
+                and getattr(dns_cfg, "scoped_enable", True)):
+            scoped_port = int(getattr(dns_cfg, "scoped_port", 5354) or 5354)
+            gw4 = str(getattr(getattr(self.cfg, "dhcp", None), "gateway_ip", "") or "").strip()
+            gw6 = ""
+            if getattr(getattr(self.cfg, "dhcp", None), "ipv6_enable", True):
+                pfx = str(getattr(getattr(self.cfg, "dhcp", None), "ipv6_prefix", "") or "").strip()
+                if pfx:
+                    try:
+                        gw6 = str(ipaddress.ip_network(pfx, strict=False).network_address + 1)
+                    except ValueError:
+                        gw6 = ""
+            listen = [h for h in ("127.0.0.1", gw4, gw6, "::1") if h]
+            if self.scoped_dns is None:
+                def _on_scoped_query(ip: str, domain: str) -> None:
+                    if self.dnslog is not None and self.dnslog.running:
+                        self.dnslog.push_query(ip, domain)
+                self.scoped_dns = ScopedDnsServer(
+                    port=scoped_port,
+                    listen_hosts=listen,
+                    on_query=_on_scoped_query,
+                )
+            if self.scoped_dns_fw is None and isinstance(self.engine, NftablesEngine):
+                self.scoped_dns_fw = ScopedDnsFirewall(
+                    port=scoped_port, target_ip4=gw4, target_ip6=gw6)
         if self.vpn_manager is None:
             self.vpn_manager = _make_vpn_manager(self.cfg)
         if self.tun2socks_manager is None:
@@ -665,6 +694,20 @@ class Gateway:
 
         log.info("DHCP + DNS via dnsmasq on the client subnet — Python "
                  "DHCP/DNS/ARP stack not used")
+
+        if self.scoped_dns is not None:
+            try:
+                await self.scoped_dns.start()
+                if self.scoped_dns_fw is not None:
+                    self.scoped_dns_fw.port = self.scoped_dns.bound_port
+                await self._sync_dns_rules()
+            except Exception as e:  # noqa: BLE001
+                log.warning("scoped DNS filter start notice: %s", e)
+                if self.scoped_dns_fw is not None:
+                    try:
+                        await asyncio.to_thread(self.scoped_dns_fw.clear)
+                    except Exception:  # noqa: BLE001
+                        pass
 
         # -- maintenance loop -----------------------------------------------
         if self._maintenance_task is None:
@@ -2330,8 +2373,58 @@ class Gateway:
                 await asyncio.to_thread(
                     manager.apply, devices, rules, dns_servers, device_ids_by_user,
                     static_map, schedule_sites)
+                await self._sync_scoped_dns(devices, rules, static_map, porn_state)
         except Exception:  # noqa: BLE001
             log.exception("failed to sync DNS filtering rules")
+
+    async def _sync_scoped_dns(
+        self,
+        devices: list[Any],
+        rules: list[Any],
+        static_map: dict[str, tuple[str, str]],
+        porn_state: dict[str, Any] | None,
+    ) -> None:
+        """Keep the in-process scoped DNS filter and nftables redirect synced."""
+        if self.scoped_dns is None:
+            return
+        ip_map: dict[str, str] = {}
+        for lease in await self.database.list_leases():
+            if lease.ip and lease.mac:
+                ip_map[lease.ip] = lease.mac.lower()
+        for mac, (ip4, ip6) in static_map.items():
+            m_lo = mac.lower()
+            if ip4:
+                ip_map[ip4] = m_lo
+            if ip6:
+                ip_map[ip6.lower()] = m_lo
+        for ip_k, mac_v in (self._last_ip_to_mac or {}).items():
+            if ip_k and mac_v:
+                ip_map[ip_k] = mac_v.lower()
+        dev_by_mac = {d.mac.lower(): (d.id, d.user_id)
+                      for d in devices if d.mac}
+        dev_by_ip = {ip: dev_by_mac[mac]
+                     for ip, mac in ip_map.items() if mac in dev_by_mac}
+        bypass_ip = ("1.1.1.3"
+                     if porn_state and porn_state.get("enabled")
+                     else "1.1.1.1")
+        self.scoped_dns.update_state(
+            rules, dev_by_ip, bypass_upstream=(bypass_ip, 53))
+        scoped_users = {
+            r.scope_id for r in rules
+            if getattr(r, "enabled", True)
+            and r.scope == _db.DNS_SCOPE_USER and r.scope_id is not None
+        }
+        scoped_devs = {
+            r.scope_id for r in rules
+            if getattr(r, "enabled", True)
+            and r.scope == _db.DNS_SCOPE_DEVICE and r.scope_id is not None
+        }
+        target_ips = [
+            ip for ip, (did, uid) in dev_by_ip.items()
+            if did in scoped_devs or (uid is not None and uid in scoped_users)
+        ]
+        if self.scoped_dns_fw is not None and self.scoped_dns._started:
+            await asyncio.to_thread(self.scoped_dns_fw.sync, target_ips)
 
 
     async def _sync_schedules(self, ip_to_mac_all: dict[str, str] | None = None) -> None:
@@ -3022,6 +3115,16 @@ class Gateway:
             self.shaper.stop()  # leaves tc rules in place (conservative)
         if self.arp_lock is not None:
             self.arp_lock.stop()  # responder thread exits; deny rules stay
+        if self.scoped_dns_fw is not None:
+            try:
+                await asyncio.to_thread(self.scoped_dns_fw.clear)
+            except Exception:  # noqa: BLE001
+                log.debug("scoped_dns_fw clear failed", exc_info=True)
+        if self.scoped_dns is not None:
+            try:
+                await self.scoped_dns.stop()
+            except Exception:  # noqa: BLE001
+                log.debug("scoped_dns stop failed", exc_info=True)
         if self.dnslog is not None:
             # Persist the read cursor so a restart resumes without re-reading
             # (and never double-counts the pre-shutdown tail), then stop the

@@ -573,8 +573,8 @@ def render_rules(rules: Iterable[Any], dns_servers: Iterable[tuple[str, Optional
             lines.append(f"address=/{domain}/{target}")
 
     if scoped_skipped:
-        log.warning("skipped %d per-user/per-device domain rule(s): dnsmasq "
-                    "can only apply domain rules to every client", scoped_skipped)
+        log.debug("skipped %d per-user/per-device domain rule(s) in dnsmasq "
+                  "(enforced by scoped DNS proxy)", scoped_skipped)
 
     # Per-client DNS servers are handed out over DHCP for that device's tag,
     # the one per-client DNS knob dnsmasq has. A global override stays an

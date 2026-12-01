@@ -356,6 +356,9 @@ class DnsFilterConfig:
     #: restart does not need to re-fetch before an already-enabled preset's
     #: rules can be rebuilt). Relative paths resolve under the project root.
     preset_cache_dir: str = "data/dns_presets"
+    #: Per-user / per-device scoped DNS forwarder (quota/scoped_dns.py).
+    scoped_enable: bool = True
+    scoped_port: int = 5354
 
 
 @dataclass
