@@ -208,6 +208,17 @@ class ShapingConfig:
     #: ``line_margin_pct`` applies). 0 = off.
     vpn_down_mbps: float = 0.0
     vpn_up_mbps: float = 0.0
+    #: Automatically reserve WAN upload headroom and cap household traffic when
+    #: a live-stream encoder (OBS) on the gateway pushes outbound video.
+    stream_priority: bool = True
+    #: % of ``total_down_mbps`` allowed to household devices while streaming
+    #: live so downlink bursts do not bloat the modem or stall stream ACKs.
+    stream_down_pct: float = 55.0
+    #: Extra upload headroom (Mbps) reserved above the measured OBS stream rate.
+    stream_headroom_mbps: float = 0.6
+    #: Minimum household floor (Mbps) kept active while live streaming.
+    stream_min_up_mbps: float = 1.0
+    stream_min_down_mbps: float = 12.0
 
 
 @dataclass

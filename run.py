@@ -63,6 +63,7 @@ from quota.netmgr import TopologyManager
 from quota.nftables import NftablesEngine
 from quota.schedule_nft import ScheduleFirewall
 from quota.scoped_dns import ScopedDnsFirewall, ScopedDnsServer
+from quota.stream_priority import ObsStreamMonitor, compute_stream_caps
 from quota.tailscale import TailscaleManager
 from quota.upnp import (SETTING_KEY as UPNP_SETTING_KEY, UpnpContext,
                         UpnpManager, normalize_settings as upnp_settings)
@@ -303,6 +304,9 @@ class Gateway:
             "dhcp_v4": "", "dhcp_v6": "", "shaper": "", "reason": "",
         }
         self._last_lan_reconcile = 0.0
+        #: Live-stream priority monitor (reserves uplink for active OBS live).
+        self.stream_monitor: ObsStreamMonitor | None = ObsStreamMonitor()
+        self._stream_priority_active: bool = False
         #: quota.disk_share.DiskShareManager, wired in main() (Share > Network drives)
         self.disk_shares: object | None = None
         #: internet schedules: the ``inet quota_schedule`` nft table
@@ -2252,6 +2256,48 @@ class Gateway:
                             total_down = 30.0
                         if total_up <= 0:
                             total_up = 10.0
+
+                sc = self.cfg.shaping
+                stream_active = False
+                if (shaping_enabled and not vpn_active
+                        and getattr(sc, "stream_priority", True)
+                        and self.stream_monitor is not None
+                        and (total_down > 0 or total_up > 0)):
+                    try:
+                        st = await asyncio.to_thread(self.stream_monitor.probe)
+                        if st.active:
+                            stream_active = True
+                            total_down, total_up = compute_stream_caps(
+                                total_down, total_up, st.obs_up_mbps,
+                                down_pct=getattr(sc, "stream_down_pct", 55.0),
+                                headroom_mbps=getattr(
+                                    sc, "stream_headroom_mbps", 0.6),
+                                min_down_mbps=getattr(
+                                    sc, "stream_min_down_mbps", 12.0),
+                                min_up_mbps=getattr(
+                                    sc, "stream_min_up_mbps", 1.0),
+                            )
+                            if not self._stream_priority_active:
+                                log.info(
+                                    "live stream priority ON (OBS %.2f Mbps -> "
+                                    "house %.1f/%.1f Mbps)",
+                                    st.obs_up_mbps, total_down, total_up)
+                                await self.database.add_event(
+                                    f"Live stream priority ON (OBS "
+                                    f"~{st.obs_up_mbps:.1f} Mbps -> house "
+                                    f"{total_down:.1f}/{total_up:.1f} Mbps)",
+                                    "info")
+                    except Exception:  # noqa: BLE001
+                        log.debug("live stream probe failed", exc_info=True)
+                if not stream_active and self._stream_priority_active:
+                    log.info(
+                        "live stream priority OFF (restored house %.1f/%.1f Mbps)",
+                        total_down, total_up)
+                    await self.database.add_event(
+                        f"Live stream priority OFF (restored house "
+                        f"{total_down:.1f}/{total_up:.1f} Mbps)",
+                        "info")
+                self._stream_priority_active = stream_active
 
                 # A tree rebuild runs ~70-115+ sequential `tc` subprocesses
                 # (~1.5-5 s). Keep it OFF the event loop (WS pushes + API
