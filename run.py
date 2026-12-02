@@ -285,6 +285,9 @@ class Gateway:
     #: Pre-warm kernel allow sets for exempt / schedule-allowed domains (covers
     #: CDN rotation + dnsmasq cache hits across quota-gateway restarts).
     SITE_WARM_INTERVAL = 180.0
+    #: Refresh CDN-backed SafeSearch VIPs (Bing, DDG, Brave, Yandex, Pixabay)
+    #: rarely — each change rewrites quota-domains.conf and restarts dnsmasq.
+    SAFESEARCH_EXTRA_INTERVAL = 21600.0
 
     def __init__(self, cfg: cfg_mod.Config,
                  config_path: str | Path | None = None,
@@ -2466,12 +2469,18 @@ class Gateway:
         """Resolve dynamic SafeSearch target IPs (Bing, DuckDuckGo, Brave, Yandex)."""
         now = time.monotonic()
         if (self._safesearch_extra_ips
-                and (now - self._safesearch_extra_ts) < self.SITE_WARM_INTERVAL):
+                and (now - self._safesearch_extra_ts) < self.SAFESEARCH_EXTRA_INTERVAL):
             return self._safesearch_extra_ips
         targets = list(_dns_rules.SAFESEARCH_EXTRA_TARGETS)
         resolved = await asyncio.to_thread(self._resolve_hosts, targets)
         if resolved:
-            self._safesearch_extra_ips = resolved
+            normalized = {
+                host: (sorted(set(v4)), sorted(set(v6)))
+                for host, (v4, v6) in resolved.items()
+            }
+            merged = dict(self._safesearch_extra_ips)
+            merged.update(normalized)
+            self._safesearch_extra_ips = merged
             self._safesearch_extra_ts = now
         elif not self._safesearch_extra_ips:
             self._safesearch_extra_ts = now

@@ -458,7 +458,9 @@ def test_render_rules_safesearch_and_doh_guard_passes_dnsmasq(tmp_path: Path):
     assert "address=/mask.icloud.com/\n" in text
     assert "address=/_dns.resolver.arpa/\n" in text
     assert "address=/dns.google/0.0.0.0\n" in text
+    assert "address=/dns.google/::\n" in text
     assert "address=/cloudflare-dns.com/0.0.0.0\n" in text
+    assert "address=/cloudflare-dns.com/::\n" in text
     assert "host-record=www.google.com,216.239.38.120,2001:4860:4802:32::78\n" in text
     assert "host-record=www.google.com.eg,216.239.38.120,2001:4860:4802:32::78\n" in text
     assert "host-record=images.google.com.eg,216.239.38.120,2001:4860:4802:32::78\n" in text
@@ -547,5 +549,48 @@ def test_gateway_sync_dns_rules_enforces_safesearch_and_doh_guard(tmp_path: Path
             assert gw.scoped_dns._safesearch_global is False
         finally:
             await gw.database.close()
+
+    asyncio.run(body())
+
+
+def test_safesearch_extra_ips_cached_past_site_warm_interval_and_sorted(tmp_path: Path, monkeypatch):
+    import asyncio
+    from core.config import Config
+    from run import Gateway
+
+    async def body():
+        cfg = Config(db_path=str(tmp_path / "gw.db"))
+        gw = Gateway(cfg)
+        calls: list[list[str]] = []
+
+        def fake_resolve(hosts):
+            calls.append(list(hosts))
+            if len(calls) == 1:
+                return {"safe.search.brave.com": (["13.224.106.97", "13.224.106.47"], ["2600:9000:2::1", "2600:9000:1::1"])}
+            return {"safe.search.brave.com": (["52.85.118.12"], ["2600:9000:3::1"])}
+
+        gw._resolve_hosts = fake_resolve  # type: ignore[method-assign]
+        clock = [1000.0]
+        monkeypatch.setattr("run.time.monotonic", lambda: clock[0])
+
+        first = await gw._get_safesearch_extra_ips()
+        assert len(calls) == 1
+        assert first["safe.search.brave.com"] == (
+            ["13.224.106.47", "13.224.106.97"],
+            ["2600:9000:1::1", "2600:9000:2::1"],
+        )
+
+        # Past SITE_WARM_INTERVAL (180 s) but still well under 6 hours:
+        # must NOT re-query CDNs and trigger a dnsmasq restart.
+        clock[0] += gw.SITE_WARM_INTERVAL + 30.0
+        second = await gw._get_safesearch_extra_ips()
+        assert len(calls) == 1
+        assert second == first
+
+        # Past SAFESEARCH_EXTRA_INTERVAL (6 h): refreshes once cleanly.
+        clock[0] += gw.SAFESEARCH_EXTRA_INTERVAL + 1.0
+        third = await gw._get_safesearch_extra_ips()
+        assert len(calls) == 2
+        assert third["safe.search.brave.com"] == (["52.85.118.12"], ["2600:9000:3::1"])
 
     asyncio.run(body())

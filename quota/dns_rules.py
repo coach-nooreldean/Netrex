@@ -612,6 +612,7 @@ def render_safesearch_lines(
         lines.append(f"address=/{dom}/")
     for dom in DOH_BLOCK_DOMAINS:
         lines.append(f"address=/{dom}/0.0.0.0")
+        lines.append(f"address=/{dom}/::")
     for host, (v4_list, v6_list) in build_safesearch_host_map(extra_ips).items():
         if not _is_safe_config_token(host):
             continue
