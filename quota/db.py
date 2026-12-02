@@ -1903,6 +1903,37 @@ class Database:
         await self.conn.commit()
         return cur.rowcount
 
+    async def list_known_domains_matching(
+        self, suffixes: Iterable[str], limit: int = 300
+    ) -> list[str]:
+        """Return most-queried domains in ``dns_history`` matching any suffix."""
+        clean = list(dict.fromkeys(
+            s.strip().lower().lstrip("*.").rstrip(".")
+            for s in suffixes if s and s.strip()
+        ))
+        if not clean:
+            return []
+        hits: dict[str, int] = {}
+        cap = max(1, int(limit))
+        for i in range(0, len(clean), 40):
+            chunk = clean[i:i + 40]
+            clauses = " OR ".join("(domain=? OR domain LIKE ?)" for _ in chunk)
+            params: list[Any] = []
+            for s in chunk:
+                params.extend((s, f"%.{s}"))
+            params.append(cap)
+            rows = await self.conn.execute_fetchall(
+                f"SELECT domain, SUM(count) hits FROM dns_history "
+                f"WHERE {clauses} GROUP BY domain ORDER BY hits DESC LIMIT ?",
+                tuple(params),
+            )
+            for row in rows:
+                dom = str(row["domain"] or "")
+                if dom:
+                    hits[dom] = hits.get(dom, 0) + int(row["hits"] or 0)
+        ordered = sorted(hits.items(), key=lambda item: (-item[1], item[0]))
+        return [dom for dom, _cnt in ordered[:cap]]
+
     # -- daily quota -----------------------------------------------------------
 
     async def get_daily_cap(self, user_id: int, date: str) -> dict[str, Any] | None:

@@ -8,6 +8,9 @@ match it. Release notes are composed from a version's section below.)_
 
 ## [Unreleased]
 
+Added:
+- **Zero-rated / always-on apps and sites** (such as WhatsApp and Snapchat): domains listed in the always-exempt list stay reachable at all times — even when a person reaches their daily cap or monthly quota, during scheduled bedtime cutoffs, or across custom per-user/per-device DNS filters — without counting toward daily or monthly usage.
+
 Fixed:
 - Moving the cable to a different gateway network card could stop new devices from getting an address, even while DNS and internet still seemed to work. The gateway now detects the active card and reconnects DHCP and speed limits to it automatically, including after a restart, so devices can join and renew without manual network-file edits.
 

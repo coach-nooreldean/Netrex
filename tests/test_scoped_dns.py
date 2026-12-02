@@ -14,6 +14,8 @@ from quota.scoped_dns import (
     ScopedDnsMatcher,
     ScopedDnsServer,
     build_blocked_reply,
+    extract_dns_ips,
+    host_in_domains,
     parse_dns_query,
 )
 
@@ -265,3 +267,102 @@ def test_scoped_dns_firewall_script_and_cache_gate():
     fw.clear()
     assert len(scripts) == 2
     assert "redirect" not in scripts[1] and "dnat" not in scripts[1]
+
+
+def test_extract_dns_ips_and_host_in_domains():
+    q = _dns_query("edge.whatsapp.net")
+    parsed = parse_dns_query(q)
+    assert parsed is not None
+    txid, _qname, _qt, _qc, q_end = parsed
+    # Build CNAME + A + AAAA answers using compressed pointer 0xc00c
+    hdr = struct.pack("!HHHHHH", txid, 0x8180, 1, 3, 0, 0)
+    cname_rdata = b"\x03cdn\xc0\x0c"
+    rr_cname = b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 60, len(cname_rdata)) + cname_rdata
+    rr_a = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("157.240.1.54")
+    rr_aaaa = b"\xc0\x0c" + struct.pack("!HHIH", 28, 1, 60, 16) + ipaddress.IPv6Address("2a03:2880::1").packed
+    pkt = hdr + q[12:q_end] + rr_cname + rr_a + rr_aaaa
+    assert extract_dns_ips(pkt) == (["157.240.1.54"], ["2a03:2880::1"])
+    assert extract_dns_ips(q) == ([], [])  # queries yield nothing
+
+    assert host_in_domains("e1.whatsapp.net", {"whatsapp.net"}) is True
+    assert host_in_domains("whatsapp.net", {"whatsapp.net"}) is True
+    assert host_in_domains("evilwhatsapp.net", {"whatsapp.net"}) is False
+
+
+def test_scoped_dns_emits_exempt_ips_on_bypass_and_upstream():
+    async def _body():
+        loop = asyncio.get_running_loop()
+        exempt_events: list[tuple[str, list[str], list[str]]] = []
+
+        class MockDnsProto(asyncio.DatagramProtocol):
+            def __init__(self, ip: str) -> None:
+                self.ip = ip
+                self.tr = None
+
+            def connection_made(self, tr):
+                self.tr = tr
+
+            def datagram_received(self, data, addr):
+                parsed = parse_dns_query(data)
+                if parsed and self.tr:
+                    self.tr.sendto(_dns_a_answer(data, parsed[4], self.ip), addr)
+
+        u1, _ = await loop.create_datagram_endpoint(
+            lambda: MockDnsProto("93.184.216.34"), local_addr=("127.0.0.1", 0))
+        u2, _ = await loop.create_datagram_endpoint(
+            lambda: MockDnsProto("1.2.3.4"), local_addr=("127.0.0.1", 0))
+        up_port = u1.get_extra_info("socket").getsockname()[1]
+        by_port = u2.get_extra_info("socket").getsockname()[1]
+
+        srv = ScopedDnsServer(
+            host="127.0.0.1",
+            port=0,
+            listen_hosts=["127.0.0.1"],
+            upstream=("127.0.0.1", up_port),
+            bypass_upstream=("127.0.0.1", by_port),
+            on_exempt_ips=lambda dom, v4, v6: exempt_events.append((dom, v4, v6)),
+        )
+        rules = [
+            _rule("global", "block", "globalbad.test"),
+            _rule("user", "block", "tiktok.com", scope_id=3),
+            _rule("user", "allow", "globalbad.test", scope_id=3),
+        ]
+        srv.update_state(
+            rules,
+            {"127.0.0.1": (10, 3)},
+            exempt_domains=["whatsapp.net", "globalbad.test"],
+        )
+        await srv.start()
+        port = srv.bound_port
+
+        async def _udp_rpc(payload: bytes) -> bytes:
+            fut: asyncio.Future[bytes] = loop.create_future()
+
+            class ClientProto(asyncio.DatagramProtocol):
+                def datagram_received(self, data, _addr):
+                    if not fut.done():
+                        fut.set_result(data)
+
+            tr, _ = await loop.create_datagram_endpoint(
+                ClientProto, remote_addr=("127.0.0.1", port))
+            try:
+                tr.sendto(payload)
+                return await asyncio.wait_for(fut, timeout=2)
+            finally:
+                tr.close()
+
+        try:
+            await _udp_rpc(_dns_query("g.whatsapp.net"))
+            await _udp_rpc(_dns_query("globalbad.test"))
+            await _udp_rpc(_dns_query("youtube.com"))
+            await _udp_rpc(_dns_query("v16.tiktok.com"))
+            assert ("g.whatsapp.net", ["93.184.216.34"], []) in exempt_events
+            assert ("globalbad.test", ["1.2.3.4"], []) in exempt_events
+            assert all(dom not in ("youtube.com", "v16.tiktok.com")
+                       for dom, _, _ in exempt_events)
+        finally:
+            await srv.stop()
+            u1.close()
+            u2.close()
+
+    asyncio.run(_body())

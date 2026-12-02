@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import datetime as _dt
 import ipaddress
 import json
@@ -62,7 +63,12 @@ from quota.latency_probe import ArpRttProbe
 from quota.netmgr import TopologyManager
 from quota.nftables import NftablesEngine
 from quota.schedule_nft import ScheduleFirewall
-from quota.scoped_dns import ScopedDnsFirewall, ScopedDnsServer
+from quota.scoped_dns import (
+    ScopedDnsFirewall,
+    ScopedDnsServer,
+    clean_domain_set,
+    host_in_domains,
+)
 from quota.stream_priority import ObsStreamMonitor, compute_stream_caps
 from quota.tailscale import TailscaleManager
 from quota.upnp import (SETTING_KEY as UPNP_SETTING_KEY, UpnpContext,
@@ -276,6 +282,9 @@ class Gateway:
     #: append-only and otherwise unbounded — the only real disk-growth risk.
     EVENTS_PRUNE_INTERVAL = 3600.0
     EVENTS_RETENTION_SEC = 30 * 86400
+    #: Pre-warm kernel allow sets for exempt / schedule-allowed domains (covers
+    #: CDN rotation + dnsmasq cache hits across quota-gateway restarts).
+    SITE_WARM_INTERVAL = 180.0
 
     def __init__(self, cfg: cfg_mod.Config,
                  config_path: str | Path | None = None,
@@ -316,6 +325,11 @@ class Gateway:
         self.dns_manager: _dns_rules.DnsRuleManager | None = None  # domain filtering
         self.scoped_dns: ScopedDnsServer | None = None
         self.scoped_dns_fw: ScopedDnsFirewall | None = None
+        self._exempt_sites: set[str] = set()
+        self._schedule_sites: set[str] = set()
+        self._warm_site_sig: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        self._warm_site_ts: float = 0.0
+        self._warm_site_task: asyncio.Task | None = None
         #: VPN-share policy routing (quota.vpnshare.VpnShareManager); None
         #: when cfg.vpn_share.enabled is false. Reconciles the client-subnet
         #: routing into the box's tunnel + the engine's gateway-meter
@@ -560,6 +574,7 @@ class Gateway:
                     port=scoped_port,
                     listen_hosts=listen,
                     on_query=_on_scoped_query,
+                    on_exempt_ips=self._on_scoped_exempt_ips,
                 )
             if self.scoped_dns_fw is None and isinstance(self.engine, NftablesEngine):
                 self.scoped_dns_fw = ScopedDnsFirewall(
@@ -712,6 +727,8 @@ class Gateway:
                         await asyncio.to_thread(self.scoped_dns_fw.clear)
                     except Exception:  # noqa: BLE001
                         pass
+        else:
+            await self._sync_dns_rules()
 
         # -- maintenance loop -----------------------------------------------
         if self._maintenance_task is None:
@@ -2416,12 +2433,134 @@ class Gateway:
                 static_map = {r["mac"]: (r.get("ip", ""), r.get("ip6", ""))
                               for r in static_leases_list}
                 schedule_sites = await self.service.schedule_sites()
+                exempt_sites = await self.service.exempt_sites()
+                self._exempt_sites = clean_domain_set(exempt_sites)
+                self._schedule_sites = clean_domain_set(schedule_sites)
                 await asyncio.to_thread(
                     manager.apply, devices, rules, dns_servers, device_ids_by_user,
-                    static_map, schedule_sites)
-                await self._sync_scoped_dns(devices, rules, static_map, porn_state)
+                    static_map, schedule_sites, exempt_sites)
+                watched = self._exempt_sites | self._schedule_sites
+                await self._sync_scoped_dns(
+                    devices, rules, static_map, porn_state, watched)
+                self._maybe_schedule_warm_sites(
+                    sorted(self._exempt_sites), sorted(self._schedule_sites))
         except Exception:  # noqa: BLE001
             log.exception("failed to sync DNS filtering rules")
+
+    def _on_scoped_exempt_ips(
+        self, qname: str, ips4: list[str], ips6: list[str]
+    ) -> None:
+        """Schedule kernel allow-set updates from live ScopedDnsServer answers."""
+        if not (ips4 or ips6):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._push_site_ips(qname, ips4, ips6))
+
+    async def _push_site_ips(
+        self, qname: str, ips4: list[str], ips6: list[str]
+    ) -> None:
+        """Add IPs resolved for *qname* to the matching kernel allow sets."""
+        try:
+            in_exempt = host_in_domains(qname, self._exempt_sites)
+            in_sched = in_exempt or host_in_domains(qname, self._schedule_sites)
+            add_gw = getattr(self.engine, "add_allowed_ips", None) if in_exempt else None
+            if add_gw is not None:
+                await asyncio.to_thread(add_gw, ips4, ips6)
+            if in_sched and self.schedule_fw is not None:
+                await asyncio.to_thread(self.schedule_fw.add_allowed_ips, ips4, ips6)
+        except Exception:  # noqa: BLE001
+            log.debug("exempt IP push failed for %s", qname, exc_info=True)
+
+    @staticmethod
+    def _resolve_hosts(hosts: list[str]) -> dict[str, tuple[list[str], list[str]]]:
+        """Resolve *hosts* in parallel via system DNS for kernel pre-warming."""
+        def _one(host: str) -> tuple[str, list[str], list[str]]:
+            v4: list[str] = []
+            v6: list[str] = []
+            try:
+                infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            except OSError:
+                return host, v4, v6
+            for family, _t, _p, _c, sockaddr in infos:
+                ip = str(sockaddr[0]).split("%", 1)[0]
+                if family == socket.AF_INET and ip not in v4:
+                    v4.append(ip)
+                elif family == socket.AF_INET6 and ip not in v6:
+                    v6.append(ip)
+            return host, v4, v6
+
+        out: dict[str, tuple[list[str], list[str]]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for host, v4, v6 in pool.map(_one, hosts):
+                if v4 or v6:
+                    out[host] = (v4, v6)
+        return out
+
+    async def _warm_site_ips(
+        self, exempt_sites: list[str], schedule_sites: list[str]
+    ) -> None:
+        """Resolve exempt/schedule domains and known subdomains into allow sets."""
+        exempt_set = clean_domain_set(exempt_sites)
+        sched_set = clean_domain_set(schedule_sites)
+        all_patterns = sorted(exempt_set | sched_set)
+        if not all_patterns:
+            return
+        try:
+            known = await self.database.list_known_domains_matching(all_patterns, limit=300)
+        except Exception:  # noqa: BLE001
+            known = []
+        hosts = list(dict.fromkeys([*all_patterns, *known]))
+        resolved = await asyncio.to_thread(self._resolve_hosts, hosts)
+        if not resolved:
+            return
+        gw4: list[str] = []
+        gw6: list[str] = []
+        sch4: list[str] = []
+        sch6: list[str] = []
+        for host, (v4, v6) in resolved.items():
+            if host_in_domains(host, exempt_set):
+                gw4.extend(v4)
+                gw6.extend(v6)
+                sch4.extend(v4)
+                sch6.extend(v6)
+            elif host_in_domains(host, sched_set):
+                sch4.extend(v4)
+                sch6.extend(v6)
+        add_gw = getattr(self.engine, "add_allowed_ips", None)
+        if (gw4 or gw6) and add_gw is not None:
+            await asyncio.to_thread(add_gw, gw4, gw6)
+        if (sch4 or sch6) and self.schedule_fw is not None:
+            await asyncio.to_thread(self.schedule_fw.add_allowed_ips, sch4, sch6)
+
+    def _maybe_schedule_warm_sites(
+        self, exempt_sites: list[str], schedule_sites: list[str]
+    ) -> None:
+        """Trigger background DNS pre-warming on startup, site edit, or interval."""
+        if not exempt_sites and not schedule_sites:
+            self._warm_site_sig = ((), ())
+            return
+        sig = (tuple(exempt_sites), tuple(schedule_sites))
+        now = time.monotonic()
+        if (sig == self._warm_site_sig
+                and (now - self._warm_site_ts) < self.SITE_WARM_INTERVAL):
+            return
+        if self._warm_site_task is not None and not self._warm_site_task.done():
+            return
+        self._warm_site_sig = sig
+        self._warm_site_ts = now
+
+        async def _runner() -> None:
+            try:
+                await self._warm_site_ips(exempt_sites, schedule_sites)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("failed to pre-warm exempt site IPs")
+
+        self._warm_site_task = asyncio.create_task(_runner())
 
     async def _sync_scoped_dns(
         self,
@@ -2429,6 +2568,7 @@ class Gateway:
         rules: list[Any],
         static_map: dict[str, tuple[str, str]],
         porn_state: dict[str, Any] | None,
+        watched_domains: Optional[set[str]] = None,
     ) -> None:
         """Keep the in-process scoped DNS filter and nftables redirect synced."""
         if self.scoped_dns is None:
@@ -2453,8 +2593,16 @@ class Gateway:
         bypass_ip = ("1.1.1.3"
                      if porn_state and porn_state.get("enabled")
                      else "1.1.1.1")
+        domains = (
+            watched_domains
+            if watched_domains is not None
+            else (self._exempt_sites | self._schedule_sites)
+        )
         self.scoped_dns.update_state(
-            rules, dev_by_ip, bypass_upstream=(bypass_ip, 53))
+            rules, dev_by_ip,
+            bypass_upstream=(bypass_ip, 53),
+            exempt_domains=domains,
+        )
         scoped_users = {
             r.scope_id for r in rules
             if getattr(r, "enabled", True)
@@ -2490,12 +2638,37 @@ class Gateway:
         """API hook: a schedule was saved / paused / removed."""
         await self._sync_schedules()
 
+    async def _cancel_warm_sites(self) -> None:
+        task = self._warm_site_task
+        self._warm_site_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
     async def _apply_schedule_sites_now(self) -> None:
         """API hook: the allowed-sites list changed. Forget the addresses
         collected for the old list, then rewrite + restart dnsmasq so it
         refills them for the new one."""
+        await self._cancel_warm_sites()
         if self.schedule_fw is not None:
             await asyncio.to_thread(self.schedule_fw.reset_allowed)
+        self._warm_site_sig = None
+        self._warm_site_ts = 0.0
+        await self._sync_dns_rules()
+
+    async def _apply_exempt_sites_now(self) -> None:
+        """API hook: always-exempt sites changed; flush & refill allow sets."""
+        await self._cancel_warm_sites()
+        reset_gw = getattr(self.engine, "reset_allowed", None)
+        if reset_gw is not None:
+            await asyncio.to_thread(reset_gw)
+        if self.schedule_fw is not None:
+            await asyncio.to_thread(self.schedule_fw.reset_allowed)
+        self._warm_site_sig = None
+        self._warm_site_ts = 0.0
         await self._sync_dns_rules()
 
     async def _apply_dns_now(self) -> None:
@@ -3142,6 +3315,7 @@ class Gateway:
     # ------------------------------------------------------------- shutdown
 
     async def shutdown(self) -> None:
+        await self._cancel_warm_sites()
         if self._maintenance_task is not None:
             self._maintenance_task.cancel()
             try:
@@ -3270,6 +3444,7 @@ def main() -> None:
                          dns_apply=gateway._apply_dns_now,
                          schedule_apply=gateway._apply_schedules_now,
                          schedule_sites_apply=gateway._apply_schedule_sites_now,
+                         exempt_sites_apply=gateway._apply_exempt_sites_now,
                          vpn_apply=gateway._apply_vpn_now,
                          vpn_status_getter=gateway._vpn_status,
                          wan_renew=gateway._renew_wan_ip,

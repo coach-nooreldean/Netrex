@@ -36,6 +36,7 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
 from typing import Callable, Iterable, Optional
 
 log = logging.getLogger(__name__)
@@ -92,6 +93,9 @@ class ScheduleFirewall:
         self._ready = False
         #: last committed membership (None = unknown -> rewrite on next sync)
         self._last: Optional[tuple] = None
+        self._allow4_cache: set[str] = set()
+        self._allow6_cache: set[str] = set()
+        self._allow_lock = threading.Lock()
 
     # -- base ---------------------------------------------------------------
 
@@ -187,10 +191,52 @@ class ScheduleFirewall:
             log.info("schedules: %d device(s) off by schedule", len(macs))
         return True
 
+    @staticmethod
+    def _filter_new_ips(ips: Iterable[str], version: int, seen: set[str]) -> list[str]:
+        out: dict[str, None] = {}
+        for raw in ips:
+            try:
+                addr = ipaddress.ip_address(str(raw).strip())
+            except ValueError:
+                continue
+            if (addr.version != version or getattr(addr, "scope_id", None)
+                    or addr.is_unspecified or addr.is_loopback
+                    or addr.is_multicast or addr.is_link_local):
+                continue
+            s = str(addr)
+            if s not in seen:
+                out[s] = None
+        return list(out)
+
+    def add_allowed_ips(self, ips4: Iterable[str],
+                        ips6: Iterable[str] = ()) -> bool:
+        """Add allowed-site IPs directly (covers DNS cache hits / restarts)."""
+        with self._allow_lock:
+            new4 = self._filter_new_ips(ips4, 4, self._allow4_cache)
+            new6 = self._filter_new_ips(ips6, 6, self._allow6_cache)
+            if not new4 and not new6:
+                return True
+            if not self.ensure():
+                return False
+            t = f"{FAMILY} {TABLE}"
+            lines = []
+            if new4:
+                lines.append(f"add element {t} allow4 {{ {', '.join(new4)} }}")
+            if new6:
+                lines.append(f"add element {t} allow6 {{ {', '.join(new6)} }}")
+            if self._run("\n".join(lines) + "\n"):
+                self._allow4_cache.update(new4)
+                self._allow6_cache.update(new6)
+                return True
+            return False
+
     def reset_allowed(self) -> bool:
         """Forget the collected allowed-site addresses (the site list changed;
         dnsmasq is restarted with the new list and refills them)."""
-        if not self.ensure():
-            return False
-        t = f"{FAMILY} {TABLE}"
-        return self._run(f"flush set {t} allow4\nflush set {t} allow6\n")
+        with self._allow_lock:
+            self._allow4_cache.clear()
+            self._allow6_cache.clear()
+            if not self.ensure():
+                return False
+            t = f"{FAMILY} {TABLE}"
+            return self._run(f"flush set {t} allow4\nflush set {t} allow6\n")

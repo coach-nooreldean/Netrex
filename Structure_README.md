@@ -903,16 +903,40 @@ Time-based internet cuts per person / device (issue #32).
   20 domains per line) through the same `DnsRuleManager.apply` validation /
   rollback path. Saving the list flushes `allow4/allow6` and restarts dnsmasq
   so they refill. The allow list is shared by all schedules (one kernel set).
+- **Always-exempt (zero-rated) sites** (`settings.quota_exempt_sites`,
+  `GET/PUT /api/exempt-sites`): domains that must bypass BOTH daily/monthly
+  quota cuts + counters in `inet quota_gateway` AND schedule cuts in
+  `inet quota_schedule`:
+  - `quota/nftables.py`: `inet quota_gateway` defines `allow4` / `allow6` sets
+    (populated only with routable non-sinkhole IPs; `add_allowed_ips` /
+    `reset_allowed`). Forward chain runs `tcp option maxseg` MSS clamping, then
+    `ip daddr/saddr @allow4 accept` and `ip6 daddr/saddr @allow6 accept` BEFORE
+    `@blocked` / `@blocked6` / `@blocked_macs` drops and BEFORE `q_up_*` /
+    `q_down_*` counters; `input`/`output` accept `@allow4` BEFORE `@gw_blocked`
+    and `q_gw_*`.
+  - `quota/dns_rules.py`: `render_exempt_sites` writes
+    `/etc/dnsmasq.d/quota-exempt.conf` feeding `EXEMPT_NFTSET` into BOTH
+    `quota_gateway` (`allow4`/`allow6`) and `quota_schedule` (`allow4`/`allow6`).
+  - `quota/scoped_dns.py` & `run.py`: because `ScopedDnsServer` forwards global
+    overrides straight to bypass upstream (and `dnsmasq` cache hits do not
+    re-trigger `nftset=`), `ScopedDnsServer` extracts A/AAAA records via
+    `extract_dns_ips` for watched domains (`on_exempt_ips`), and
+    `Gateway._warm_site_ips` pre-warms apex domains + frequent matching
+    `dns_history` subdomains (`Database.list_known_domains_matching`) on boot,
+    config edit, and every `SITE_WARM_INTERVAL` (`180s`) directly into both
+    kernel allow tables via `add_allowed_ips`.
 - **Tick** (step 4): `_sync_schedules(ip_to_mac_all)` resolves the cuts and
   programs the table; devices off by schedule are also denied on network
   drives. API edits call it immediately (`schedule_apply`).
-- **Precedence**: a schedule cut wins over everything in `quota_gateway`
-  (always-allow / bypass, boosters, free mode): its chain runs first and drops
-  before any accept there. Intended: a bedtime is a bedtime.
-- **Allowed sites need the gateway's DNS**: `allow4/allow6` are only filled
-  when dnsmasq forwards the lookup. A device using its own resolver (Android
-  Private DNS, browser DoH) never fills them, so those sites stay blocked for
-  it during a cut. IPv6 rules mirror IPv4 (rule 9); validated in a real-kernel
+- **Precedence**: a schedule cut wins over quota overrides in `quota_gateway`
+  (boosters, free mode): its chain runs first and drops before any accept there
+  (unless the destination IP belongs to `allow4`/`allow6` populated by
+  `schedule_sites` or `quota_exempt_sites`). Intended: a bedtime is a bedtime.
+- **Allowed sites need the gateway's DNS**: kernel allow sets are filled from
+  both `dnsmasq` (`nftset=`) and `ScopedDnsServer` / boot-periodic resolution of
+  historical hostnames (`_warm_site_ips`). A device bypassing gateway DNS with
+  Private DNS or browser DoH cannot learn newly rotated CDN IPs unless they
+  match pre-warmed hosts. IPv6 rules mirror IPv4 (rule 9); validated in a real-kernel
   lab for IPv4 + MAC only (the lab had no IPv6).
 - **Turning the gateway off** (`scripts/gateway_off.sh`) deletes
   `quota_schedule` with the other tables, so no device stays cut until its

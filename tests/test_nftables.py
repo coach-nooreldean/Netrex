@@ -1285,3 +1285,44 @@ def test_lan_counter_carried_over_restart_is_baseline_not_usage():
     assert "192.168.2.50" not in first.lan_by_ip   # old total not counted
     fake.counters["q_lup_192_168_2_50"] = 5100
     assert eng.flush().lan_by_ip["192.168.2.50"].up == 100
+
+
+def test_allow_sets_bypass_quota_drops_and_counters():
+    fake = FakeNft()
+    eng = _engine(fake)
+    eng.start()
+    eng.update_state({"192.168.2.50": "aa:bb:cc:00:00:01"}, {"aa:bb:cc:00:00:01": True})
+    joined = " | ".join(fake.rules)
+    assert "ip daddr @allow4 accept" in joined
+    assert "ip saddr @allow4 accept" in joined
+    assert "ip6 daddr @allow6 accept" in joined
+    assert "ip6 saddr @allow6 accept" in joined
+    # Forward chain: maxseg MSS clamp -> allow4/allow6 accepts -> @blocked drops -> counters
+    assert joined.index("tcp option maxseg size set rt mtu") < joined.index("ip daddr @allow4 accept")
+    assert joined.index("ip6 saddr @allow6 accept") < joined.index("ip saddr @blocked")
+    assert joined.index("ip daddr @allow4 accept") < joined.index("counter name q_up_192_168_2_50")
+    # Gateway input/output: allow4 accepts precede @gw_blocked drops and q_gw_* counters
+    out_allow_pos = joined.rindex("ip daddr @allow4 accept")
+    in_allow_pos = joined.rindex("ip saddr @allow4 accept")
+    assert out_allow_pos < joined.index("ip daddr @gw_blocked")
+    assert in_allow_pos < joined.index("ip saddr @gw_blocked")
+
+
+def test_add_and_reset_allowed_ips_filters_and_caches():
+    fake = FakeNft()
+    eng = _engine(fake)
+    eng.start()
+    assert eng.add_allowed_ips(
+        ["157.240.1.54", "0.0.0.0", "127.0.0.1", "224.0.0.1", "169.254.1.1", "not-an-ip"],
+        ["2a03:2880:f200::1", "::", "::1", "fe80::1"],
+    )
+    assert fake._sets["inet quota_gateway"]["allow4"] == {"157.240.1.54"}
+    assert fake._sets["inet quota_gateway"]["allow6"] == {"2a03:2880:f200::1"}
+    before_calls = len(fake.calls)
+    assert eng.add_allowed_ips(["157.240.1.54"], ["2a03:2880:f200::1"])
+    assert len(fake.calls) == before_calls  # cache hit skips nft batch
+    assert eng.reset_allowed()
+    assert fake._sets["inet quota_gateway"]["allow4"] == set()
+    assert fake._sets["inet quota_gateway"]["allow6"] == set()
+    assert eng.add_allowed_ips(["157.240.1.54"])
+    assert fake._sets["inet quota_gateway"]["allow4"] == {"157.240.1.54"}

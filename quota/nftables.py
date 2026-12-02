@@ -58,9 +58,10 @@ import json
 import logging
 import re
 import tempfile
+import threading
 import time
 from ipaddress import ip_address, ip_network
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from quota.engine import EngineCounters, EngineSnapshot, GATEWAY_MAC
 
@@ -214,7 +215,8 @@ def _which_network(networks: list[str], host: str) -> str | None:
 _MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
 
 
-def _valid_addresses(values: list[str], version: int) -> list[str]:
+def _valid_addresses(values: list[str], version: int,
+                     *, routable_only: bool = False) -> list[str]:
     """Return sorted canonical IP literals of the requested address family."""
     valid: set[str] = set()
     for value in values:
@@ -222,8 +224,12 @@ def _valid_addresses(values: list[str], version: int) -> list[str]:
             address = ip_address(value)
         except ValueError:
             continue
-        if address.version == version and not getattr(address, "scope_id", None):
-            valid.add(str(address))
+        if address.version != version or getattr(address, "scope_id", None):
+            continue
+        if routable_only and (address.is_unspecified or address.is_loopback
+                              or address.is_multicast or address.is_link_local):
+            continue
+        valid.add(str(address))
     return sorted(valid)
 
 
@@ -305,6 +311,9 @@ class NftablesEngine:
         self._blocked: dict[str, bool] = {}
         #: IPs most recently programmed into the kernel `blocked` set.
         self._last_blocked_ips: list[str] | None = None
+        self._last_allow4: set[str] = set()
+        self._last_allow6: set[str] = set()
+        self._allow_lock = threading.Lock()
         ipv6_pfx = (getattr(dhcp_cfg, "ipv6_prefix", "fd00:da7a:2::/64") or "fd00:da7a:2::/64").strip()
         self._ipv6_prefix = ipv6_pfx
         self._local_networks6 = sorted({"fe80::/10", "fd00::/8", "ff00::/8", ipv6_pfx})
@@ -369,6 +378,8 @@ class NftablesEngine:
         self._last_blocked6_ips = None
         self._last_blocked_macs = None
         self._last_pending_guests = None
+        self._last_allow4 = set()
+        self._last_allow6 = set()
         self._ipv6_wan_active = None
         self._run(["add", "table", f"{FAMILY} {self.table}"])
         self._run(["flush", "table", f"{FAMILY} {self.table}"])
@@ -377,6 +388,10 @@ class NftablesEngine:
         self._run(["add", "set", f"{FAMILY} {self.table} blocked",
                    "{ type ipv4_addr; }"])
         self._run(["add", "set", f"{FAMILY} {self.table} blocked6",
+                   "{ type ipv6_addr; }"])
+        self._run(["add", "set", f"{FAMILY} {self.table} allow4",
+                   "{ type ipv4_addr; }"])
+        self._run(["add", "set", f"{FAMILY} {self.table} allow6",
                    "{ type ipv6_addr; }"])
         # MAC-keyed blocked set: drops devices whose IP is not in the lease
         # file (static-IP / lease-less quota-blocked devices). Matched by
@@ -403,6 +418,20 @@ class NftablesEngine:
         self._run(["add", "rule", f"{FAMILY} {self.table} forward",
                    "meta nfproto ipv6 jump v6gate"])
         self.set_ipv6_wan(False)
+        # Clamp TCP MSS to Path MTU on forwarded traffic BEFORE early accepts
+        # so exempt traffic (WhatsApp/Snapchat) over PPPoE also avoids PMTU stalls.
+        self._run_best_effort(["add", "rule", f"{FAMILY} {self.table} forward",
+                               "tcp flags syn tcp option maxseg size set rt mtu"])
+        # Always-allowed / zero-rated apps (e.g. WhatsApp, Snapchat): accepted
+        # BEFORE @blocked drops and BEFORE per-device counters so they stay
+        # reachable even past daily/monthly limits without burning quota.
+        for rule in (
+            "ip daddr @allow4 accept",
+            "ip saddr @allow4 accept",
+            "ip6 daddr @allow6 accept",
+            "ip6 saddr @allow6 accept",
+        ):
+            self._run(["add", "rule", f"{FAMILY} {self.table} forward", rule])
         # A blocked device is cut from the INTERNET. The drop rules carry the
         # same local-net exclusions as the counters, so its LAN traffic (printer,
         # NAS, router admin) still flows — the quota gates the internet, not the
@@ -440,9 +469,6 @@ class NftablesEngine:
                    mac6_saddr_drop])
         self._run(["add", "rule", f"{FAMILY} {self.table} forward",
                    mac6_daddr_drop])
-        # Clamp TCP MSS to Path MTU on forwarded traffic (prevents VPN/PPPoE packet fragmentation)
-        self._run_best_effort(["add", "rule", f"{FAMILY} {self.table} forward",
-                               "tcp flags syn tcp option maxseg size set rt mtu"])
         # The box's own internet: input/output hooks with q_gw_up/q_gw_down
         # counters (count_gateway) + a gw_blocked set the admin toggles. Runs
         # BEFORE the counter reset below so a carried-over q_gw_* total is
@@ -752,6 +778,10 @@ class NftablesEngine:
                    "ip daddr @gw_allowed accept"])
         self._run(["add", "rule", f"{FAMILY} {self.table} input",
                    "ip saddr @gw_allowed accept"])
+        self._run(["add", "rule", f"{FAMILY} {self.table} output",
+                   "ip daddr @allow4 accept"])
+        self._run(["add", "rule", f"{FAMILY} {self.table} input",
+                   "ip saddr @allow4 accept"])
         # gw_blocked drops BEFORE the counters: a dropped packet terminates the
         # chain, so a blocked box's attempted bytes are never counted (they
         # never leave the box — nothing is consumed from the bundle). Loopback
@@ -858,6 +888,45 @@ class NftablesEngine:
     def gateway_allowed(self) -> tuple[str, ...] | None:
         """Last ``gw_allowed`` membership pushed to the kernel (None = never)."""
         return self._gateway_allowed
+
+    def add_allowed_ips(self, ips4: Iterable[str],
+                        ips6: Iterable[str] = ()) -> bool:
+        """Add always-allowed / zero-rated destination IPs (cache-gated)."""
+        if not self.available:
+            return False
+        cand4 = _valid_addresses(list(ips4), 4, routable_only=True)
+        cand6 = _valid_addresses(list(ips6), 6, routable_only=True)
+        with self._allow_lock:
+            new4 = [ip for ip in cand4 if ip not in self._last_allow4]
+            new6 = [ip for ip in cand6 if ip not in self._last_allow6]
+            if not new4 and not new6:
+                return True
+            commands = []
+            if new4:
+                commands.append(
+                    f"add element {FAMILY} {self.table} allow4 {{ {', '.join(new4)} }}")
+            if new6:
+                commands.append(
+                    f"add element {FAMILY} {self.table} allow6 {{ {', '.join(new6)} }}")
+            code, _ = self._run_batch(commands)
+            if code == 0:
+                self._last_allow4.update(new4)
+                self._last_allow6.update(new6)
+                return True
+            return False
+
+    def reset_allowed(self) -> bool:
+        """Flush always-allowed IPs so the current domain list refills them."""
+        if not self.available:
+            return False
+        with self._allow_lock:
+            self._last_allow4.clear()
+            self._last_allow6.clear()
+            code, _ = self._run_batch([
+                f"flush set {FAMILY} {self.table} allow4",
+                f"flush set {FAMILY} {self.table} allow6",
+            ])
+            return code == 0
 
     def flush(self) -> EngineSnapshot:
         """Return byte deltas since the last flush, as an EngineSnapshot."""

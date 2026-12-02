@@ -14,6 +14,7 @@ import collections
 import datetime as _dt
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import json
 import logging
@@ -326,6 +327,7 @@ def create_app(
     disk_share_manager: Optional[object] = None,
     schedule_apply: Optional[Callable[[], object]] = None,
     schedule_sites_apply: Optional[Callable[[], object]] = None,
+    exempt_sites_apply: Optional[Callable[[], object]] = None,
     upnp_get: Optional[Callable[[], Any]] = None,
     upnp_save: Optional[Callable[[dict], Any]] = None,
     upnp_action: Optional[Callable[..., Any]] = None,
@@ -3178,18 +3180,39 @@ def create_app(
         await _apply_schedules()
         return await _schedules_payload()
 
+    async def _run_site_apply(cb: Optional[Callable[[], object]], label: str) -> None:
+        if cb is None:
+            return
+        try:
+            res = cb()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:  # noqa: BLE001
+            log.exception("%s: immediate apply failed", label)
+
     @app.put("/api/schedule-sites", dependencies=[Depends(_require_auth)])
     async def set_schedule_sites(body: ScheduleSites) -> dict[str, Any]:
         try:
             await service.set_schedule_sites(body.sites)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        if schedule_sites_apply is not None:
-            try:
-                await schedule_sites_apply()
-            except Exception:  # noqa: BLE001
-                log.exception("schedules: applying allowed sites failed")
+        await _run_site_apply(schedule_sites_apply, "schedules")
         return await _schedules_payload()
+
+    @app.get("/api/exempt-sites", dependencies=[Depends(_require_auth)])
+    async def get_exempt_sites() -> dict[str, Any]:
+        """List domains always exempt from quota drops, counters, and schedules."""
+        return {"sites": await service.exempt_sites()}
+
+    @app.put("/api/exempt-sites", dependencies=[Depends(_require_auth)])
+    async def set_exempt_sites(body: ScheduleSites) -> dict[str, Any]:
+        """Update always-exempt domains and apply kernel + dnsmasq changes."""
+        try:
+            sites = await service.set_exempt_sites(body.sites)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        await _run_site_apply(exempt_sites_apply, "exempt-sites")
+        return {"sites": sites}
 
     @app.get("/api/logs", dependencies=[Depends(_require_auth)])
     async def logs(limit: int = 300) -> dict[str, Any]:

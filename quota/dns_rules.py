@@ -670,13 +670,18 @@ def resolve_domain_status(domain: str, rules: Iterable[Any],
 #: nftables sets the "always allowed during a schedule" sites are collected in
 #: (see quota/schedule_nft.py).
 SCHEDULE_NFTSET = "4#inet#quota_schedule#allow4,6#inet#quota_schedule#allow6"
+#: nftables sets for always-allowed / zero-rated apps (bypass BOTH quota/daily
+#: cuts + counters in quota_gateway AND internet schedules in quota_schedule).
+EXEMPT_NFTSET = (
+    "4#inet#quota_gateway#allow4,6#inet#quota_gateway#allow6,"
+    "4#inet#quota_schedule#allow4,6#inet#quota_schedule#allow6"
+)
 #: domains per ``nftset=`` line (keeps every line far below dnsmasq's limit)
 _NFTSET_CHUNK = 20
 
 
-def render_schedule_sites(sites: Iterable[str]) -> str:
-    """dnsmasq lines that put every address of ``sites`` (and their
-    subdomains) into the schedule's allow sets as dnsmasq resolves them."""
+def _render_nftset_lines(sites: Iterable[str], comment: str,
+                         nftset_spec: str) -> str:
     clean: list[str] = []
     for s in sites:
         try:
@@ -685,12 +690,33 @@ def render_schedule_sites(sites: Iterable[str]) -> str:
             continue  # never write a token dnsmasq could reject
         if d not in clean:
             clean.append(d)
-    lines = ["# Managed by QuotaManager: sites allowed while an internet "
-             "schedule is on. Do not edit."]
+    lines = [comment]
     for i in range(0, len(clean), _NFTSET_CHUNK):
         chunk = clean[i:i + _NFTSET_CHUNK]
-        lines.append(f"nftset=/{'/'.join(chunk)}/{SCHEDULE_NFTSET}")
+        lines.append(f"nftset=/{'/'.join(chunk)}/{nftset_spec}")
     return "\n".join(lines) + "\n"
+
+
+def render_schedule_sites(sites: Iterable[str]) -> str:
+    """dnsmasq lines that put every address of ``sites`` (and their
+    subdomains) into the schedule's allow sets as dnsmasq resolves them."""
+    return _render_nftset_lines(
+        sites,
+        "# Managed by QuotaManager: sites allowed while an internet "
+        "schedule is on. Do not edit.",
+        SCHEDULE_NFTSET,
+    )
+
+
+def render_exempt_sites(sites: Iterable[str]) -> str:
+    """dnsmasq lines that feed zero-rated / always-allowed sites into BOTH
+    the quota exemption sets and the schedule allow sets."""
+    return _render_nftset_lines(
+        sites,
+        "# Managed by QuotaManager: sites exempt from quota, daily limits, "
+        "and schedules. Do not edit.",
+        EXEMPT_NFTSET,
+    )
 
 
 @dataclass
@@ -699,6 +725,7 @@ class DnsRuleManager:
     tags_file: str = "quota-tags.conf"
     rules_file: str = "quota-domains.conf"
     schedule_file: str = "quota-schedule.conf"
+    exempt_file: str = "quota-exempt.conf"
     reload_dnsmasq: bool = True
 
     def _write_if_changed(self, path: Path, content: str) -> bool:
@@ -720,10 +747,11 @@ class DnsRuleManager:
               dns_servers: Iterable[tuple[str, Optional[int], str]],
               device_ids_by_user: dict[int, list[int]],
               static_leases: Optional[dict[str, str]] = None,
-              schedule_sites: Optional[Iterable[str]] = None) -> bool:
+              schedule_sites: Optional[Iterable[str]] = None,
+              exempt_sites: Optional[Iterable[str]] = None) -> bool:
         """Render + write the files. Reloads dnsmasq only if a file's
         content actually changed. Returns True if a reload was triggered.
-        ``schedule_sites`` None leaves the schedule file untouched."""
+        ``schedule_sites`` / ``exempt_sites`` None leaves its file untouched."""
         tags_text = render_tags(devices, static_leases=static_leases)
         rules_text = render_rules(rules, dns_servers, device_ids_by_user)
 
@@ -733,6 +761,9 @@ class DnsRuleManager:
         if schedule_sites is not None:
             files.append((Path(self.conf_dir) / self.schedule_file,
                           render_schedule_sites(schedule_sites)))
+        if exempt_sites is not None:
+            files.append((Path(self.conf_dir) / self.exempt_file,
+                          render_exempt_sites(exempt_sites)))
         previous = {path: self._read(path) for path, _ in files}
         changed = False
         for path, text in files:

@@ -1071,6 +1071,7 @@ class QuotaService:
 
     SCHEDULES_KEY = "schedules"
     SCHEDULE_SITES_KEY = "schedule_sites"
+    EXEMPT_SITES_KEY = "quota_exempt_sites"
     MAX_SCHEDULE_SITES = 200
 
     async def list_schedules(self) -> list[_sch.Schedule]:
@@ -1147,15 +1148,19 @@ class QuotaService:
         await self._save_schedules(items)
         return items[idx]
 
-    async def schedule_sites(self) -> list[str]:
-        raw = await self.db.get_setting(self.SCHEDULE_SITES_KEY, "")
+    async def _read_site_list(self, key: str) -> list[str]:
+        """Load a validated list of site patterns stored under *key*."""
+        raw = await self.db.get_setting(key, "")
         try:
             data = json.loads(raw) if raw else []
         except ValueError:
             return []
         return [str(x) for x in data if isinstance(x, str)] if isinstance(data, list) else []
 
-    async def set_schedule_sites(self, sites: list[str]) -> list[str]:
+    async def _save_site_list(
+        self, key: str, sites: list[str], limit: int = MAX_SCHEDULE_SITES
+    ) -> list[str]:
+        """Validate, deduplicate, and persist a list of domain patterns."""
         from quota.dns_rules import normalize_pattern
         clean: list[str] = []
         for s in sites:
@@ -1167,10 +1172,26 @@ class QuotaService:
                 raise ValueError(f"not a valid site: {s!r}") from None
             if d not in clean:
                 clean.append(d)
-        if len(clean) > self.MAX_SCHEDULE_SITES:
-            raise ValueError(f"at most {self.MAX_SCHEDULE_SITES} sites")
-        await self.db.set_setting(self.SCHEDULE_SITES_KEY, json.dumps(clean))
+        if len(clean) > limit:
+            raise ValueError(f"at most {limit} sites")
+        await self.db.set_setting(key, json.dumps(clean))
         return clean
+
+    async def schedule_sites(self) -> list[str]:
+        """Return domains exempt from schedule enforcement."""
+        return await self._read_site_list(self.SCHEDULE_SITES_KEY)
+
+    async def set_schedule_sites(self, sites: list[str]) -> list[str]:
+        """Replace domains exempt from schedule enforcement."""
+        return await self._save_site_list(self.SCHEDULE_SITES_KEY, sites)
+
+    async def exempt_sites(self) -> list[str]:
+        """Return domains always exempt from quota drops and counting."""
+        return await self._read_site_list(self.EXEMPT_SITES_KEY)
+
+    async def set_exempt_sites(self, sites: list[str]) -> list[str]:
+        """Replace domains always exempt from quota drops and counting."""
+        return await self._save_site_list(self.EXEMPT_SITES_KEY, sites)
 
     async def schedule_cuts(self, now: Optional[_dt.datetime] = None
                             ) -> dict[str, _sch.Cut]:

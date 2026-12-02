@@ -9,7 +9,12 @@ from types import SimpleNamespace
 import pytest
 
 from quota import schedules as sch
-from quota.dns_rules import DnsRuleManager, render_schedule_sites
+from quota.dns_rules import (
+    EXEMPT_NFTSET,
+    DnsRuleManager,
+    render_exempt_sites,
+    render_schedule_sites,
+)
 from quota.schedule_nft import ScheduleFirewall
 
 MON = dt.date(2026, 11, 23)  # a Monday
@@ -346,3 +351,98 @@ def test_corrupt_setting_is_harmless(tmp_path):
         await db.set_setting("schedules", json.dumps([{"id": 1, "name": ""}]))
         assert await service.list_schedules() == []
     _service_run(tmp_path, body)
+
+
+def test_render_exempt_sites_and_dns_manager_file(tmp_path):
+    text = render_exempt_sites(["*.WhatsApp.com", "bad site!", "snapchat.com", "snapchat.com"])
+    lines = [ln for ln in text.splitlines() if not ln.startswith("#")]
+    assert lines == [f"nftset=/whatsapp.com/snapchat.com/{EXEMPT_NFTSET}"]
+    m = DnsRuleManager(conf_dir=str(tmp_path), reload_dnsmasq=False)
+    m.apply([], [], [], {}, None, None, ["whatsapp.net"])
+    assert EXEMPT_NFTSET in (tmp_path / "quota-exempt.conf").read_text()
+    m.apply([], [], [], {}, None, None, None)
+    assert "whatsapp.net" in (tmp_path / "quota-exempt.conf").read_text()
+
+
+def test_schedule_firewall_add_allowed_ips_filters_and_caches():
+    nft = FakeNft()
+    fw = ScheduleFirewall(["192.168.2.0/24"], [], nft)
+    assert fw.add_allowed_ips(
+        ["157.240.1.54", "0.0.0.0", "127.0.0.1", "junk"],
+        ["2a03:2880::1", "::", "::1"],
+    )
+    assert len(nft.scripts) == 2  # ensure() base script + add element batch
+    batch = nft.scripts[-1]
+    assert "add element inet quota_schedule allow4 { 157.240.1.54 }" in batch
+    assert "add element inet quota_schedule allow6 { 2a03:2880::1 }" in batch
+    assert "0.0.0.0" not in batch and "127.0.0.1" not in batch
+    assert "{ ::1 }" not in batch and ", ::1" not in batch
+    # Second identical call is cached -> zero new nft invocations
+    assert fw.add_allowed_ips(["157.240.1.54"], ["2a03:2880::1"])
+    assert len(nft.scripts) == 2
+    assert fw.reset_allowed()
+    assert fw.add_allowed_ips(["157.240.1.54"])
+    assert len(nft.scripts) == 4
+
+
+def test_service_exempt_sites(tmp_path):
+    async def body(db, service, now):
+        assert await service.exempt_sites() == []
+        assert await service.set_exempt_sites(
+            ["*.WhatsApp.com", "", "snapchat.com", "whatsapp.com"]) == [
+            "whatsapp.com", "snapchat.com"
+        ]
+        assert await service.exempt_sites() == ["whatsapp.com", "snapchat.com"]
+        with pytest.raises(ValueError):
+            await service.set_exempt_sites(["bad domain"])
+    _service_run(tmp_path, body)
+
+
+def test_database_known_domains_and_gateway_warm_site_ips(tmp_path):
+    import asyncio
+    from core.config import Config
+    from run import Gateway
+
+    async def body():
+        cfg = Config(db_path=str(tmp_path / "gw.db"))
+        gw = Gateway(cfg)
+        await gw.database.connect()
+        try:
+            dev = await gw.database.upsert_device("aa:bb:cc:00:00:11", name="Phone")
+            await gw.database.batch_add_dns_history([
+                (dev.id, "2026-12-02 18:00", "g.whatsapp.net", 10),
+                (dev.id, "2026-12-02 18:00", "whatsapp.net", 2),
+                (dev.id, "2026-12-02 18:00", "fakewhatsapp.net", 99),
+                (dev.id, "2026-12-02 18:00", "app.snapchat.com", 5),
+                (dev.id, "2026-12-02 18:00", "classroom.google.com", 3),
+            ])
+            found = await gw.database.list_known_domains_matching(
+                ["whatsapp.net", "snapchat.com"])
+            assert set(found) == {"g.whatsapp.net", "whatsapp.net", "app.snapchat.com"}
+            assert found[0] == "g.whatsapp.net"
+
+            nft = FakeNft()
+            gw_calls: list[tuple[list[str], list[str]]] = []
+            gw.schedule_fw = ScheduleFirewall(["192.168.2.0/24"], [], nft)
+            gw.engine = SimpleNamespace(
+                add_allowed_ips=lambda v4, v6: gw_calls.append((list(v4), list(v6))) or True
+            )
+
+            def fake_resolve(hosts):
+                mapping = {
+                    "whatsapp.net": (["157.240.1.54"], []),
+                    "g.whatsapp.net": (["157.240.1.60"], ["2a03:2880::60"]),
+                    "classroom.google.com": (["142.250.1.1"], []),
+                }
+                return {h: mapping[h] for h in hosts if h in mapping}
+
+            gw._resolve_hosts = fake_resolve  # type: ignore[method-assign]
+            await gw._warm_site_ips(["whatsapp.net"], ["classroom.google.com"])
+            assert gw_calls == [(["157.240.1.54", "157.240.1.60"], ["2a03:2880::60"])]
+            joined = "\n".join(nft.scripts)
+            assert "157.240.1.54" in joined
+            assert "142.250.1.1" in joined
+        finally:
+            await gw.database.close()
+
+    asyncio.run(body())

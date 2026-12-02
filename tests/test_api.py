@@ -3303,6 +3303,12 @@ def test_internet_schedule_api(client):
     assert r.status_code == 200 and r.json()["sites"] == ["classroom.google.com"]
     assert c.put("/api/schedule-sites", json={"sites": ["no way"]}).status_code == 422
 
+    assert c.get("/api/exempt-sites").json()["sites"] == []
+    r = c.put("/api/exempt-sites", json={"sites": ["*.WhatsApp.com", "snapchat.com"]})
+    assert r.status_code == 200 and r.json()["sites"] == ["whatsapp.com", "snapchat.com"]
+    assert c.get("/api/exempt-sites").json()["sites"] == ["whatsapp.com", "snapchat.com"]
+    assert c.put("/api/exempt-sites", json={"sites": ["no way"]}).status_code == 422
+
     assert c.delete(f"/api/schedules/{s['id']}").status_code == 200
     assert c.delete(f"/api/schedules/{s['id']}").status_code == 404
     assert c.get("/api/schedules").json()["schedules"] == []

@@ -40,6 +40,7 @@ _MAC_NORMALIZE_DEFAULT = ("0.0.0.0", "::")
 
 RunScript = Callable[[str], bool]
 QueryCallback = Callable[[str, str], None]
+ExemptIpsCallback = Callable[[str, list[str], list[str]], None]
 
 
 def _default_run(script: str) -> bool:
@@ -108,6 +109,73 @@ def parse_dns_query(packet: bytes) -> tuple[int, str, int, int, int] | None:
     qtype, qclass = struct.unpack("!HH", packet[off:off + 4])
     qname = ".".join(labels).lower().rstrip(".")
     return txid, qname, qtype, qclass, off + 4
+
+
+def _skip_dns_name(packet: bytes, off: int) -> Optional[int]:
+    """Advance past an RFC 1035 domain name (supporting compression pointers)."""
+    limit = len(packet)
+    while off < limit:
+        length = packet[off]
+        if length == 0:
+            return off + 1
+        if (length & 0xC0) == 0xC0:
+            return off + 2 if off + 2 <= limit else None
+        if length > 63:
+            return None
+        off += 1 + length
+    return None
+
+
+def extract_dns_ips(packet: bytes) -> tuple[list[str], list[str]]:
+    """Extract IPv4 (A) and IPv6 (AAAA) addresses from a DNS response answer section."""
+    if len(packet) < 12:
+        return [], []
+    _txid, flags, qdcount, ancount, _ns, _ar = struct.unpack("!HHHHHH", packet[:12])
+    if (flags & 0x8000) == 0 or (flags & 0x000F) != 0 or ancount == 0:
+        return [], []
+    off = 12
+    for _ in range(qdcount):
+        nxt = _skip_dns_name(packet, off)
+        if nxt is None or nxt + 4 > len(packet):
+            return [], []
+        off = nxt + 4
+
+    ips4: list[str] = []
+    ips6: list[str] = []
+    for _ in range(ancount):
+        nxt = _skip_dns_name(packet, off)
+        if nxt is None or nxt + 10 > len(packet):
+            break
+        rtype, rclass, _ttl, rdlen = struct.unpack("!HHIH", packet[nxt:nxt + 10])
+        rdata_off = nxt + 10
+        if rdata_off + rdlen > len(packet):
+            break
+        if rclass == 1:
+            rdata = packet[rdata_off:rdata_off + rdlen]
+            if rtype == DNS_QTYPE_A and rdlen == 4:
+                ips4.append(str(ipaddress.IPv4Address(rdata)))
+            elif rtype == DNS_QTYPE_AAAA and rdlen == 16:
+                ips6.append(str(ipaddress.IPv6Address(rdata)))
+        off = rdata_off + rdlen
+    return list(dict.fromkeys(ips4)), list(dict.fromkeys(ips6))
+
+
+def clean_domain_set(domains: Iterable[str]) -> set[str]:
+    """Normalize an iterable of domain patterns into a lowercase set."""
+    return {
+        str(d).strip().lower().lstrip("*.").rstrip(".")
+        for d in domains
+        if str(d).strip()
+    }
+
+
+def host_in_domains(qname: str, domains: set[str]) -> bool:
+    """Return True if *qname* equals or is a subdomain of any pattern in *domains*."""
+    d = (qname or "").lower().rstrip(".")
+    if not d or not domains:
+        return False
+    parts = d.split(".")
+    return any(".".join(parts[i:]) in domains for i in range(len(parts)))
 
 
 def build_blocked_reply(query: bytes, q_end: int, qtype: int,
@@ -346,6 +414,7 @@ class ScopedDnsServer:
         upstream: tuple[str, int] = DEFAULT_UPSTREAM,
         bypass_upstream: tuple[str, int] = DEFAULT_BYPASS_UPSTREAM,
         on_query: Optional[QueryCallback] = None,
+        on_exempt_ips: Optional[ExemptIpsCallback] = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -353,8 +422,10 @@ class ScopedDnsServer:
         self.upstream = upstream
         self.bypass_upstream = bypass_upstream
         self.on_query = on_query
+        self.on_exempt_ips = on_exempt_ips
         self._matcher = ScopedDnsMatcher()
         self._dev_by_ip: dict[str, tuple[int, Optional[int]]] = {}
+        self._exempt_domains: set[str] = set()
         self._udp_transports: list[asyncio.DatagramTransport] = []
         self._tcp_servers: list[asyncio.Server] = []
         self._started = False
@@ -372,11 +443,14 @@ class ScopedDnsServer:
         rules: Iterable[Any],
         dev_by_ip: dict[str, tuple[int, Optional[int]]],
         bypass_upstream: Optional[tuple[str, int]] = None,
+        exempt_domains: Optional[Iterable[str]] = None,
     ) -> None:
         self._matcher = ScopedDnsMatcher(rules)
         self._dev_by_ip = {_norm_ip(k): v for k, v in dev_by_ip.items() if _norm_ip(k)}
         if bypass_upstream is not None:
             self.bypass_upstream = bypass_upstream
+        if exempt_domains is not None:
+            self._exempt_domains = clean_domain_set(exempt_domains)
 
     async def _bind_pair(self, loop: asyncio.AbstractEventLoop, addr: str, port: int) -> bool:
         """Bind both UDP and TCP on a single explicit IPv4 or IPv6 address."""
@@ -498,11 +572,33 @@ class ScopedDnsServer:
             if writer is not None:
                 writer.close()
 
+    def _maybe_emit_exempt(self, query: bytes, reply: Optional[bytes]) -> None:
+        """Forward resolved A/AAAA IPs for watched domains into kernel allow sets."""
+        cb = self.on_exempt_ips
+        domains = self._exempt_domains
+        if cb is None or not domains or reply is None:
+            return
+        parsed = parse_dns_query(query)
+        if parsed is None:
+            return
+        qname = parsed[1]
+        if not host_in_domains(qname, domains):
+            return
+        ips4, ips6 = extract_dns_ips(reply)
+        if not (ips4 or ips6):
+            return
+        try:
+            cb(qname, ips4, ips6)
+        except Exception:  # noqa: BLE001
+            pass
+
     async def _handle_udp(self, transport: asyncio.DatagramTransport,
                           data: bytes, addr: tuple[Any, ...]) -> None:
         client_ip = _norm_ip(str(addr[0])) if addr else ""
         local_reply, target = self._decide_reply(data, client_ip)
         reply = local_reply if local_reply is not None else await self._forward_udp(data, target)
+        if local_reply is None:
+            self._maybe_emit_exempt(data, reply)
         if reply is not None:
             try:
                 transport.sendto(reply, addr)
@@ -525,6 +621,8 @@ class ScopedDnsServer:
                 query = await asyncio.wait_for(reader.readexactly(length), timeout=5.0)
                 local_reply, target = self._decide_reply(query, client_ip)
                 reply = local_reply if local_reply is not None else await self._forward_tcp(query, target)
+                if local_reply is None:
+                    self._maybe_emit_exempt(query, reply)
                 if reply is None:
                     break
                 writer.write(struct.pack("!H", len(reply)) + reply)
