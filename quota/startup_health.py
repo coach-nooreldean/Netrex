@@ -20,7 +20,9 @@ app from starting (the rest of the stack degrades gracefully).
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import re
 import subprocess
 from pathlib import Path
 from typing import Callable
@@ -237,10 +239,22 @@ def _has_ipv6_addr(run: RunCommand, iface: str, addr: str) -> bool:
     return code == 0 and f" {addr}/" in (out or "")
 
 
+def _canon_cidr(item: str) -> str:
+    """Return canonical CIDR text for valid IPs, or *item* unchanged."""
+    try:
+        return str(ipaddress.ip_interface(item))
+    except ValueError:
+        return item
+
+
 def _nm_list(value: str) -> list[str]:
-    """Parse NetworkManager's comma-separated address property output."""
-    return [item.strip() for item in value.replace("\n", ",").split(",")
-            if item.strip() and item.strip() != "--"]
+    """Parse NetworkManager's terse comma-separated address property output."""
+    out: list[str] = []
+    for raw in re.split(r"(?<!\\),", value.replace("\n", ",")):
+        item = re.sub(r"\\([:,\\])", r"\1", raw).strip()
+        if item and item != "--":
+            out.append(_canon_cidr(item))
+    return out
 
 
 def _persist_nm_addresses(run: RunCommand, iface: str,
@@ -295,8 +309,27 @@ def _persist_nm_addresses(run: RunCommand, iface: str,
         log.error("could not read NetworkManager addresses for %s: %s",
                   iface, (current_v4 or current_v6).strip())
         return False
-    desired_v4 = list(dict.fromkeys(_nm_list(current_v4) + addresses))
-    desired_v6 = list(dict.fromkeys(_nm_list(current_v6) + ipv6_addresses))
+    cur4 = _nm_list(current_v4)
+    cur6 = _nm_list(current_v6)
+    desired_v4 = list(dict.fromkeys(cur4 + [_canon_cidr(a) for a in addresses]))
+    desired_v6 = list(dict.fromkeys(cur6 + [_canon_cidr(a) for a in ipv6_addresses]))
+
+    code_act, active_uuid = run(["nmcli", "-g", "GENERAL.CON-UUID", "device",
+                                 "show", iface])
+    active_uuid = active_uuid.strip() if code_act == 0 else ""
+    if active_uuid == "--":
+        active_uuid = ""
+
+    if desired_v4 == cur4 and desired_v6 == cur6 and active_uuid == connection_uuid:
+        code_mg, out_mg = run(["nmcli", "-g", "ipv4.method,ipv4.gateway",
+                               "connection", "show", "uuid", connection_uuid])
+        mg_lines = [ln.strip() for ln in (out_mg or "").splitlines()]
+        method_ok = code_mg == 0 and len(mg_lines) >= 1 and mg_lines[0] == "manual"
+        gw_cur = mg_lines[1] if len(mg_lines) >= 2 else ""
+        gw_ok = (not uplink_gateway) or (gw_cur == uplink_gateway)
+        if method_ok and gw_ok:
+            return True
+
     command = ["nmcli", "connection", "modify", "uuid", connection_uuid,
                "ipv4.method", "manual", "ipv4.addresses", ",".join(desired_v4),
                "ipv6.method", "auto"]
@@ -311,11 +344,6 @@ def _persist_nm_addresses(run: RunCommand, iface: str,
 
     # A device with no active profile needs a connection activation; an active
     # device can reapply the updated profile without tearing down its link.
-    code, active_uuid = run(["nmcli", "-g", "GENERAL.CON-UUID", "device",
-                             "show", iface])
-    active_uuid = active_uuid.strip() if code == 0 else ""
-    if active_uuid == "--":
-        active_uuid = ""
     if active_uuid == connection_uuid:
         code, out = run(["nmcli", "device", "reapply", iface])
     else:

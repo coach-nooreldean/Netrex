@@ -350,6 +350,48 @@ class TestEnsureNetworkInfrastructure:
         assert ["nmcli", "connection", "up", "uuid", "new-uuid",
                 "ifname", "enx001122334455"] in calls
 
+    def test_nm_unescapes_terse_ipv6_and_skips_redundant_modify(self):
+        from quota.startup_health import _nm_list, _persist_nm_addresses
+
+        assert _nm_list(r"fd00\:da7a\:2\:\:1/64") == ["fd00:da7a:2::1/64"]
+
+        calls = []
+
+        def nm(argv):
+            calls.append(argv)
+            if argv == ["nmcli", "-g", "RUNNING", "general"]:
+                return 0, "running\n"
+            if argv == ["nmcli", "-g", "GENERAL.CON-UUID", "device", "show", "eno1"]:
+                return 0, "uuid-1\n"
+            if argv == ["nmcli", "-g", "ipv4.addresses", "connection", "show", "uuid", "uuid-1"]:
+                return 0, "192.168.1.110/24, 192.168.2.1/24\n"
+            if argv == ["nmcli", "-g", "ipv6.addresses", "connection", "show", "uuid", "uuid-1"]:
+                return 0, r"fd00\:da7a\:2\:\:1/64" + "\n"
+            if argv == ["nmcli", "-g", "ipv4.method,ipv4.gateway", "connection", "show", "uuid", "uuid-1"]:
+                return 0, "manual\n192.168.1.1\n"
+            return 0, ""
+
+        assert _persist_nm_addresses(
+            nm, "eno1", ["192.168.2.1/24", "192.168.1.110/24"],
+            ["fd00:da7a:2::1/64"], "192.168.1.1") is True
+        assert not [c for c in calls if c[:3] == ["nmcli", "connection", "modify"]]
+        assert not [c for c in calls if c[:3] == ["nmcli", "device", "reapply"]]
+
+        # Missing one IPv4 address -> modifies with unescaped IPv6 list (no \:)
+        calls.clear()
+
+        def nm_missing(argv):
+            calls.append(argv)
+            if argv == ["nmcli", "-g", "ipv4.addresses", "connection", "show", "uuid", "uuid-1"]:
+                return 0, "192.168.1.110/24\n"
+            return nm(argv)
+
+        assert _persist_nm_addresses(
+            nm_missing, "eno1", ["192.168.2.1/24", "192.168.1.110/24"],
+            ["fd00:da7a:2::1/64"], "192.168.1.1") is True
+        change = next(c for c in calls if c[:3] == ["nmcli", "connection", "modify"])
+        assert change[change.index("ipv6.addresses") + 1] == "fd00:da7a:2::1/64"
+
     def test_addr_add_failure_returns_false(self, tmp_path: Path) -> None:
         """A failed address add (no root) is reported via False, never raised."""
         other = "2: eth0    inet 10.9.9.5/24 brd 10.9.9.255 scope global eth0\n"

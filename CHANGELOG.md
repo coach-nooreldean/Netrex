@@ -13,6 +13,7 @@ Added:
 
 Fixed:
 - Moving the cable to a different gateway network card could stop new devices from getting an address, even while DNS and internet still seemed to work. The gateway now detects the active card and reconnects DHCP and speed limits to it automatically, including after a restart, so devices can join and renew without manual network-file edits.
+- Fixed an address-escaping bug when reading existing IPv6 addresses back from NetworkManager (`nmcli -g`), which previously logged repeated persistence errors and unnecessarily re-applied already-configured LAN profiles on every maintenance check.
 - When adult-content filtering is enabled, SafeSearch is now locked strictly across Google (including regional domains such as `google.com.eg` and Google Images), Bing, DuckDuckGo, Brave Search, Yandex, and Pixabay, without letting default fallback DNS resolvers race ahead or letting browsers bypass filtering via Private DNS / DNS-over-HTTPS.
 
 ## [0.6.0] — 2026-11-27
