@@ -700,6 +700,11 @@ class UpnpManager:
         finally:
             self._installing = False
 
+    def _install_hint(self) -> str:
+        if not self._which("apt-get") and self._which("pacman"):
+            return "sudo pacman -S miniupnpc && yay -S miniupnpd-nft"
+        return "sudo apt install miniupnpd-nftables miniupnpc"
+
     def status(self, settings: UpnpSettings | None,
                ctx: UpnpContext | None) -> dict[str, Any]:
         return {
@@ -711,7 +716,7 @@ class UpnpManager:
             "ext_ip": self._ext_ip if self._state == "running" else "",
             "topology": ctx.topology if ctx else "",
             "mappings": self.mappings() if self._state == "running" else [],
-            "install_cmd": "sudo apt install miniupnpd-nftables miniupnpc",
+            "install_cmd": self._install_hint(),
         }
 
     def stop(self) -> None:

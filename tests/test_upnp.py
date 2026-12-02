@@ -408,6 +408,11 @@ def test_install_uses_apt_only_and_reports_other_distros(tmp_path):
         _t.sleep(0.05)
     assert ["fake-install"] in h.cmds
 
+    mgr_arch = UpnpManager(tmp_path / "s", run=h.run, which=lambda n: "/usr/bin/pacman"
+                           if n == "pacman" else None)
+    assert "pacman" in mgr_arch.status(None, None)["install_cmd"]
+    assert "miniupnpd-nft" in mgr_arch.status(None, None)["install_cmd"]
+
 
 # -- firewall hook ----------------------------------------------------------------------
 
