@@ -366,3 +366,79 @@ def test_scoped_dns_emits_exempt_ips_on_bypass_and_upstream():
             u2.close()
 
     asyncio.run(_body())
+
+
+def test_scoped_dns_safesearch_and_doh_nxdomain():
+    from quota.dns_rules import DOH_BLOCK_DOMAINS, DOH_NXDOMAIN_DOMAINS, build_safesearch_host_map
+
+    async def _body():
+        loop = asyncio.get_running_loop()
+        seen_upstream: list[str] = []
+
+        class MockUp(asyncio.DatagramProtocol):
+            def __init__(self) -> None:
+                self.tr = None
+
+            def connection_made(self, tr):
+                self.tr = tr
+
+            def datagram_received(self, data, addr):
+                parsed = parse_dns_query(data)
+                if parsed and self.tr:
+                    seen_upstream.append(parsed[1])
+                    self.tr.sendto(_dns_a_answer(data, parsed[4], "93.184.216.34"), addr)
+
+        u1, _ = await loop.create_datagram_endpoint(MockUp, local_addr=("127.0.0.1", 0))
+        up_port = u1.get_extra_info("socket").getsockname()[1]
+
+        srv = ScopedDnsServer(
+            host="127.0.0.1",
+            port=0,
+            listen_hosts=["127.0.0.1"],
+            upstream=("127.0.0.1", up_port),
+            bypass_upstream=("127.0.0.1", up_port),
+        )
+        srv.update_state(
+            [],
+            {"127.0.0.1": (10, 3)},
+            safesearch_hosts=build_safesearch_host_map(),
+            doh_block_domains=DOH_BLOCK_DOMAINS,
+            doh_nxdomain_domains=DOH_NXDOMAIN_DOMAINS,
+            safesearch_scope=(True, (), ()),
+        )
+        await srv.start()
+        port = srv.bound_port
+
+        async def _rpc(dom: str, qtype: int = 1) -> tuple[int, int, tuple[list[str], list[str]]]:
+            fut: asyncio.Future[bytes] = loop.create_future()
+
+            class ClientProto(asyncio.DatagramProtocol):
+                def datagram_received(self, data, _addr):
+                    if not fut.done():
+                        fut.set_result(data)
+
+            tr, _ = await loop.create_datagram_endpoint(
+                ClientProto, remote_addr=("127.0.0.1", port))
+            try:
+                tr.sendto(_dns_query(dom, qtype=qtype))
+                rep = await asyncio.wait_for(fut, timeout=2)
+                _tx, flags, _qd, an, _ns, _ar = struct.unpack("!HHHHHH", rep[:12])
+                return flags & 0xF, an, extract_dns_ips(rep)
+            finally:
+                tr.close()
+
+        try:
+            assert await _rpc("www.google.com.eg", 1) == (0, 1, (["216.239.38.120"], []))
+            assert await _rpc("images.google.com", 28) == (0, 1, ([], ["2001:4860:4802:32::78"]))
+            assert await _rpc("www.google.com", 65) == (0, 0, ([], []))
+            assert await _rpc("use-application-dns.net", 1) == (3, 0, ([], []))
+            assert await _rpc("_dns.resolver.arpa", 1) == (3, 0, ([], []))
+            assert await _rpc("cloudflare-dns.com", 1) == (0, 1, (["0.0.0.0"], []))
+            assert await _rpc("dns.google", 1) == (0, 1, (["0.0.0.0"], []))
+            assert await _rpc("accounts.google.com", 1) == (0, 1, (["93.184.216.34"], []))
+            assert seen_upstream == ["accounts.google.com"]
+        finally:
+            await srv.stop()
+            u1.close()
+
+    asyncio.run(_body())

@@ -1416,10 +1416,11 @@ filtering running directly on top of `dnsmasq`:
   - **⚡ Standard**: StevenBlack unified hosts blocklist (~45,000 domains), optimized for
     minimal memory footprint and zero false positives on common streaming services.
 - **Parental Controls & Category Blocking**:
-  - **Adult Content / Porn Filter**: Two-layer hybrid protection:
-    - Layer 1: Cloudflare Family upstream DNS (`1.1.1.3` / `1.0.0.3`) for dynamic real-time
-      categorization and hard SafeSearch enforcement on Google, Bing, and YouTube.
-    - Layer 2: Fast local blocklist (`PORN_DOMAINS`) compiled directly into zero-route directives.
+  - **Adult Content / Porn Filter**: Four-layer hybrid protection (`quota/dns_rules.py`, `quota/scoped_dns.py`, `quota/nftables.py`, `run.py`):
+    - Layer 1: Cloudflare Family upstream DNS (`1.1.1.3` / `1.0.0.3`); when a global upstream override is present, `DnsRuleManager.apply` comments out `all-servers` and default `server=` lines in `quota-gateway.conf` (restoring them if cleared) so `1.1.1.1`/`8.8.8.8` never outrace Family DNS.
+    - Layer 2: Fast local blocklist (`PORN_DOMAINS`) compiled directly into `0.0.0.0` directives.
+    - Layer 3: Mandatory SafeSearch VIP pinning (`host-record=` in `quota-domains.conf` and synthetic responses in `ScopedDnsServer` including empty `HTTPS`/`SVCB` replies) across all 187 official Google search ccTLDs (`google.com`, `www.google.*`, `images.google.*`, `video.google.*`, `encrypted.google.com` -> `forcesafesearch.google.com`), plus resolved VIPs for Bing (`strict.bing.com`), DuckDuckGo (`safe.duckduckgo.com`), Brave (`safe.search.brave.com`), Yandex (`familysearch.yandex.ru`), and Pixabay (`safesearch.pixabay.com`).
+    - Layer 4: Secure-DNS bypass guard (`DOH_NXDOMAIN_DOMAINS` + `DOH_BLOCK_DOMAINS` + `inet quota_gateway dns_guard` dropping forwarded DoT/DoQ port `853` and known public DoH resolver IPv4/IPv6 port `443`).
   - **Social Media Blocklist**: Blocks TikTok, Instagram, Facebook, Twitter/X, Reddit, Snapchat, Discord.
   - **Gambling & Crypto Scams**: Curated blocklist of online casinos and crypto phishing vectors.
   - **Streaming Throttling**: Restricts access to YouTube, Netflix, Prime Video, Twitch.

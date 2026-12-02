@@ -214,6 +214,37 @@ def build_blocked_reply(query: bytes, q_end: int, qtype: int,
     return header + question + answer
 
 
+def build_nxdomain_reply(query: bytes, q_end: int) -> bytes:
+    """Build an authoritative NXDOMAIN (RCODE=3) DNS response."""
+    txid, req_flags = struct.unpack("!HH", query[:4])
+    resp_flags = 0x8083 | (req_flags & 0x0100)
+    return struct.pack("!HHHHHH", txid, resp_flags, 1, 0, 0, 0) + query[12:q_end]
+
+
+def build_safesearch_reply(
+    query: bytes, q_end: int, qtype: int,
+    addrs_v4: list[str], addrs_v6: list[str], ttl: int = 300,
+) -> bytes:
+    """Build a synthetic NOERROR answer pinning A/AAAA records or empty for HTTPS/SVCB."""
+    txid, req_flags = struct.unpack("!HH", query[:4])
+    resp_flags = 0x8080 | (req_flags & 0x0100)
+    question = query[12:q_end]
+    wanted = addrs_v4 if qtype == DNS_QTYPE_A else (addrs_v6 if qtype == DNS_QTYPE_AAAA else [])
+    expected_ver = 4 if qtype == DNS_QTYPE_A else 6
+    answers: list[bytes] = []
+    for raw in wanted:
+        try:
+            addr = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if addr.version == expected_ver:
+            answers.append(
+                b"\xc0\x0c" + struct.pack("!HHIH", qtype, 1, ttl, len(addr.packed)) + addr.packed
+            )
+    header = struct.pack("!HHHHHH", txid, resp_flags, 1, len(answers), 0, 0)
+    return header + question + b"".join(answers)
+
+
 def _prefer_rule(candidate: Any, current: Optional[Any]) -> Any:
     """Choose the higher-precedence rule at identical scope and domain."""
     if current is None:
@@ -426,6 +457,12 @@ class ScopedDnsServer:
         self._matcher = ScopedDnsMatcher()
         self._dev_by_ip: dict[str, tuple[int, Optional[int]]] = {}
         self._exempt_domains: set[str] = set()
+        self._safesearch_hosts: dict[str, tuple[list[str], list[str]]] = {}
+        self._doh_block_domains: set[str] = set()
+        self._doh_nxdomain_domains: set[str] = set()
+        self._safesearch_global = False
+        self._safesearch_users: set[int] = set()
+        self._safesearch_devices: set[int] = set()
         self._udp_transports: list[asyncio.DatagramTransport] = []
         self._tcp_servers: list[asyncio.Server] = []
         self._started = False
@@ -444,6 +481,10 @@ class ScopedDnsServer:
         dev_by_ip: dict[str, tuple[int, Optional[int]]],
         bypass_upstream: Optional[tuple[str, int]] = None,
         exempt_domains: Optional[Iterable[str]] = None,
+        safesearch_hosts: Optional[dict[str, tuple[list[str], list[str]]]] = None,
+        doh_block_domains: Optional[Iterable[str]] = None,
+        doh_nxdomain_domains: Optional[Iterable[str]] = None,
+        safesearch_scope: Optional[tuple[bool, Iterable[int], Iterable[int]]] = None,
     ) -> None:
         self._matcher = ScopedDnsMatcher(rules)
         self._dev_by_ip = {_norm_ip(k): v for k, v in dev_by_ip.items() if _norm_ip(k)}
@@ -451,6 +492,29 @@ class ScopedDnsServer:
             self.bypass_upstream = bypass_upstream
         if exempt_domains is not None:
             self._exempt_domains = clean_domain_set(exempt_domains)
+        if safesearch_hosts is not None:
+            self._safesearch_hosts = {
+                str(k).strip().lower().rstrip("."): (list(v[0]), list(v[1]))
+                for k, v in safesearch_hosts.items() if str(k).strip()
+            }
+        if doh_block_domains is not None:
+            self._doh_block_domains = clean_domain_set(doh_block_domains)
+        if doh_nxdomain_domains is not None:
+            self._doh_nxdomain_domains = clean_domain_set(doh_nxdomain_domains)
+        if safesearch_scope is not None:
+            glb, uids, dids = safesearch_scope
+            self._safesearch_global = bool(glb)
+            self._safesearch_users = {int(x) for x in uids}
+            self._safesearch_devices = {int(x) for x in dids}
+
+    def _client_has_safesearch(
+        self, dev_id: Optional[int], usr_id: Optional[int]
+    ) -> bool:
+        return (
+            self._safesearch_global
+            or (usr_id is not None and usr_id in self._safesearch_users)
+            or (dev_id is not None and dev_id in self._safesearch_devices)
+        )
 
     async def _bind_pair(self, loop: asyncio.AbstractEventLoop, addr: str, port: int) -> bool:
         """Bind both UDP and TCP on a single explicit IPv4 or IPv6 address."""
@@ -535,6 +599,15 @@ class ScopedDnsServer:
             return build_blocked_reply(query, q_end, qtype, None), self.upstream
         if status == "redirected" and rule is not None:
             return build_blocked_reply(query, q_end, qtype, getattr(rule, "target_ip", None)), self.upstream
+        if self._client_has_safesearch(dev_id, usr_id):
+            if host_in_domains(qname, self._doh_nxdomain_domains):
+                return build_nxdomain_reply(query, q_end), self.upstream
+            pinned = self._safesearch_hosts.get(qname)
+            if pinned is not None:
+                return build_safesearch_reply(
+                    query, q_end, qtype, pinned[0], pinned[1]), self.upstream
+            if status != "allowed" and host_in_domains(qname, self._doh_block_domains):
+                return build_blocked_reply(query, q_end, qtype, None), self.upstream
         if overrode_global:
             return None, self.bypass_upstream
         return None, self.upstream

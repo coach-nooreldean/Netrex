@@ -1326,3 +1326,29 @@ def test_add_and_reset_allowed_ips_filters_and_caches():
     assert fake._sets["inet quota_gateway"]["allow6"] == set()
     assert eng.add_allowed_ips(["157.240.1.54"])
     assert fake._sets["inet quota_gateway"]["allow4"] == {"157.240.1.54"}
+
+
+def test_doh_guard_toggle_and_cache_gate():
+    fake = FakeNft()
+    eng = _engine(fake)
+    eng.start()
+    joined = " | ".join(fake.rules)
+    assert "jump dns_guard" in joined
+    assert eng.doh_guard_active is False
+
+    before = len(fake.calls)
+    eng.set_doh_guard(False)
+    assert len(fake.calls) == before  # unchanged -> cache hit
+
+    eng.set_doh_guard(True)
+    assert eng.doh_guard_active is True
+    guard_rules = [r for t, r in fake._rules if t == "inet quota_gateway"]
+    assert any("tcp dport 853 drop" in r for r in guard_rules)
+    assert any("udp dport 853 drop" in r for r in guard_rules)
+    assert any("1.1.1.1" in r and "tcp dport 443 drop" in r for r in guard_rules)
+    assert any("2001:4860:4860::8888" in r and "udp dport 443 drop" in r for r in guard_rules)
+
+    # Disabling flushes the dns_guard chain
+    eng.set_doh_guard(False)
+    assert eng.doh_guard_active is False
+    assert ["nft", "flush", "chain", "inet quota_gateway dns_guard"] in fake.calls

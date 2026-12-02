@@ -442,3 +442,110 @@ def test_reload_reports_failed_validation(monkeypatch):
     monkeypatch.setattr(dr.subprocess, "run", fake_run)
     assert manager._reload() is False
     assert calls == [["dnsmasq", "--test"]]  # never restarted
+
+
+@pytest.mark.skipif(shutil.which("dnsmasq") is None, reason="dnsmasq not installed")
+def test_render_rules_safesearch_and_doh_guard_passes_dnsmasq(tmp_path: Path):
+    extra = {"strict.bing.com": (["150.171.27.16", "150.171.28.16"], ["2620:1ec:33::16"])}
+    text = dr.render_rules(
+        [_FakeRule("global", None, "block", "pornhub.com")],
+        [("global", None, "1.1.1.3"), ("global", None, "1.0.0.3")],
+        {},
+        safe_search=True,
+        safesearch_ips=extra,
+    )
+    assert "address=/use-application-dns.net/\n" in text
+    assert "address=/mask.icloud.com/\n" in text
+    assert "address=/_dns.resolver.arpa/\n" in text
+    assert "address=/dns.google/0.0.0.0\n" in text
+    assert "address=/cloudflare-dns.com/0.0.0.0\n" in text
+    assert "host-record=www.google.com,216.239.38.120,2001:4860:4802:32::78\n" in text
+    assert "host-record=www.google.com.eg,216.239.38.120,2001:4860:4802:32::78\n" in text
+    assert "host-record=images.google.com.eg,216.239.38.120,2001:4860:4802:32::78\n" in text
+    assert "host-record=www.bing.com,150.171.27.16,2620:1ec:33::16\n" in text
+    assert "host-record=www.bing.com,150.171.28.16\n" in text
+    assert "accounts.google.com" not in text
+
+    conf = tmp_path / "quota-domains.conf"
+    conf.write_text(text)
+    probe = subprocess.run(["dnsmasq", "--test", "-C", str(conf)],
+                           capture_output=True, text=True)
+    assert probe.returncode == 0, probe.stderr
+
+
+def test_manager_toggles_gateway_upstreams_on_global_dns_override(tmp_path: Path, monkeypatch):
+    gw = tmp_path / "quota-gateway.conf"
+    original = (
+        "interface=eno1\n"
+        "no-resolv\n"
+        "all-servers\n"
+        "server=1.1.1.1\n"
+        "server=8.8.8.8\n"
+    )
+    gw.write_text(original, encoding="utf-8")
+    manager = dr.DnsRuleManager(conf_dir=str(tmp_path), reload_dnsmasq=True)
+    monkeypatch.setattr(manager, "_reload", lambda: True)
+
+    assert manager.apply([], [], [("global", None, "1.1.1.3")], {}, safe_search=True) is True
+    overridden = gw.read_text(encoding="utf-8")
+    assert "\nall-servers\n" not in overridden
+    assert "\nserver=1.1.1.1\n" not in overridden
+    assert "\nserver=8.8.8.8\n" not in overridden
+    assert f"{dr._GW_OVERRIDE_PREFIX}server=1.1.1.1" in overridden
+
+    # Turning global override off restores all default upstreams cleanly
+    assert manager.apply([], [], [], {}, safe_search=False) is True
+    assert gw.read_text(encoding="utf-8") == original
+
+    # Failed dnsmasq --test rolls back quota-gateway.conf too
+    monkeypatch.setattr(manager, "_reload", lambda: False)
+    assert manager.apply([], [], [("global", None, "1.1.1.3")], {}, safe_search=True) is False
+    assert gw.read_text(encoding="utf-8") == original
+
+
+def test_gateway_sync_dns_rules_enforces_safesearch_and_doh_guard(tmp_path: Path):
+    import asyncio
+    from types import SimpleNamespace
+    from core.config import Config
+    from quota.scoped_dns import ScopedDnsServer
+    from run import Gateway
+
+    async def body():
+        (tmp_path / "quota-gateway.conf").write_text(
+            "interface=eno1\nall-servers\nserver=1.1.1.1\n", encoding="utf-8"
+        )
+        cfg = Config(db_path=str(tmp_path / "gw.db"))
+        gw = Gateway(cfg)
+        await gw.database.connect()
+        try:
+            doh_calls: list[bool] = []
+            gw.engine = SimpleNamespace(set_doh_guard=lambda active: doh_calls.append(active))
+            gw.dns_manager = dr.DnsRuleManager(conf_dir=str(tmp_path), reload_dnsmasq=False)
+            gw.scoped_dns = ScopedDnsServer(listen_hosts=["127.0.0.1"])
+            gw._resolve_hosts = lambda hosts: {  # type: ignore[method-assign]
+                "strict.bing.com": (["150.171.27.16"], []),
+            }
+
+            await gw.database.set_preset_state("porn", True, scope="global", domain_count=1)
+            await gw._sync_dns_rules()
+
+            assert doh_calls == [True]
+            domains_conf = (tmp_path / "quota-domains.conf").read_text(encoding="utf-8")
+            assert "server=1.1.1.3\n" in domains_conf
+            assert "host-record=www.google.com.eg,216.239.38.120" in domains_conf
+            assert "host-record=www.bing.com,150.171.27.16" in domains_conf
+            gw_conf = (tmp_path / "quota-gateway.conf").read_text(encoding="utf-8")
+            assert "\nserver=1.1.1.1\n" not in gw_conf
+            assert gw.scoped_dns._safesearch_global is True
+            assert "www.google.com.eg" in gw.scoped_dns._safesearch_hosts
+            assert "dns.google" in gw.scoped_dns._doh_block_domains
+
+            await gw.database.set_preset_state("porn", False, scope="global", domain_count=0)
+            await gw._sync_dns_rules()
+            assert doh_calls == [True, False]
+            assert "\nserver=1.1.1.1\n" in (tmp_path / "quota-gateway.conf").read_text(encoding="utf-8")
+            assert gw.scoped_dns._safesearch_global is False
+        finally:
+            await gw.database.close()
+
+    asyncio.run(body())

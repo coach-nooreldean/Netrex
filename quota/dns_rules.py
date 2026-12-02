@@ -237,6 +237,104 @@ PORN_DOMAINS: set[str] = {
     "plugrush.com", "reporno.com", "sex.com", "xxx.com",
 }
 
+SAFESEARCH_GOOGLE_V4 = "216.239.38.120"
+SAFESEARCH_GOOGLE_V6 = "2001:4860:4802:32::78"
+
+GOOGLE_SEARCH_DOMAINS: tuple[str, ...] = (
+    "google.com", "google.ad", "google.ae", "google.com.af", "google.com.ag",
+    "google.al", "google.am", "google.co.ao", "google.com.ar", "google.as",
+    "google.at", "google.com.au", "google.az", "google.ba", "google.com.bd",
+    "google.be", "google.bf", "google.bg", "google.com.bh", "google.bi",
+    "google.bj", "google.com.bn", "google.com.bo", "google.com.br", "google.bs",
+    "google.bt", "google.co.bw", "google.by", "google.com.bz", "google.ca",
+    "google.cd", "google.cf", "google.cg", "google.ch", "google.ci",
+    "google.co.ck", "google.cl", "google.cm", "google.cn", "google.com.co",
+    "google.co.cr", "google.com.cu", "google.cv", "google.com.cy", "google.cz",
+    "google.de", "google.dj", "google.dk", "google.dm", "google.com.do",
+    "google.dz", "google.com.ec", "google.ee", "google.com.eg", "google.es",
+    "google.com.et", "google.fi", "google.com.fj", "google.fm", "google.fr",
+    "google.ga", "google.ge", "google.gg", "google.com.gh", "google.com.gi",
+    "google.gl", "google.gm", "google.gr", "google.com.gt", "google.gy",
+    "google.com.hk", "google.hn", "google.hr", "google.ht", "google.hu",
+    "google.co.id", "google.ie", "google.co.il", "google.im", "google.co.in",
+    "google.iq", "google.is", "google.it", "google.je", "google.com.jm",
+    "google.jo", "google.co.jp", "google.co.ke", "google.com.kh", "google.ki",
+    "google.kg", "google.co.kr", "google.com.kw", "google.kz", "google.la",
+    "google.com.lb", "google.li", "google.lk", "google.co.ls", "google.lt",
+    "google.lu", "google.lv", "google.com.ly", "google.co.ma", "google.md",
+    "google.me", "google.mg", "google.mk", "google.ml", "google.com.mm",
+    "google.mn", "google.com.mt", "google.mu", "google.mv", "google.mw",
+    "google.com.mx", "google.com.my", "google.co.mz", "google.com.na",
+    "google.com.ng", "google.com.ni", "google.ne", "google.nl", "google.no",
+    "google.com.np", "google.nr", "google.nu", "google.co.nz", "google.com.om",
+    "google.com.pa", "google.com.pe", "google.com.pg", "google.com.ph",
+    "google.com.pk", "google.pl", "google.pn", "google.com.pr", "google.ps",
+    "google.pt", "google.com.py", "google.com.qa", "google.ro", "google.ru",
+    "google.rw", "google.com.sa", "google.com.sb", "google.sc", "google.se",
+    "google.com.sg", "google.sh", "google.si", "google.sk", "google.com.sl",
+    "google.sn", "google.so", "google.sm", "google.sr", "google.st",
+    "google.com.sv", "google.td", "google.tg", "google.co.th", "google.com.tj",
+    "google.tl", "google.tm", "google.tn", "google.to", "google.com.tr",
+    "google.tt", "google.com.tw", "google.co.tz", "google.com.ua",
+    "google.co.ug", "google.co.uk", "google.com.uy", "google.co.uz",
+    "google.com.vc", "google.co.ve", "google.co.vi", "google.com.vn",
+    "google.vu", "google.ws", "google.rs", "google.co.za", "google.co.zm",
+    "google.co.zw", "google.cat",
+)
+
+SAFESEARCH_EXTRA_TARGETS: dict[str, tuple[str, ...]] = {
+    "strict.bing.com": ("bing.com", "www.bing.com", "cn.bing.com", "global.bing.com"),
+    "safe.duckduckgo.com": ("duckduckgo.com", "www.duckduckgo.com", "start.duckduckgo.com"),
+    "safe.search.brave.com": ("search.brave.com",),
+    "familysearch.yandex.ru": ("yandex.ru", "www.yandex.ru", "ya.ru"),
+    "safesearch.pixabay.com": ("pixabay.com", "www.pixabay.com"),
+}
+
+DOH_NXDOMAIN_DOMAINS: tuple[str, ...] = (
+    "use-application-dns.net",
+    "_dns.resolver.arpa",
+    "mask.icloud.com",
+    "mask-h2.icloud.com",
+)
+
+DOH_BLOCK_DOMAINS: tuple[str, ...] = (
+    "dns.google", "dns.google.com", "dns64.dns.google",
+    "cloudflare-dns.com", "mozilla.cloudflare-dns.com",
+    "chrome.cloudflare-dns.com", "security.cloudflare-dns.com",
+    "family.cloudflare-dns.com", "1dot1dot1dot1.cloudflare-dns.com",
+    "dns.quad9.net", "dns9.quad9.net", "dns10.quad9.net", "dns11.quad9.net",
+    "doh.opendns.com", "familyshield.opendns.com", "dns.opendns.com",
+    "dns.nextdns.io", "dns.adguard-dns.com", "dns.adguard.com",
+    "family.adguard-dns.com", "doh.cleanbrowsing.org",
+    "dns.yandex.net", "common.dot.dns.yandex.net", "dns.controld.com",
+)
+
+_GW_OVERRIDE_PREFIX = "# [overridden by quota-domains] "
+
+
+def build_safesearch_host_map(
+    extra_ips: Optional[dict[str, tuple[list[str], list[str]]]] = None,
+) -> dict[str, tuple[list[str], list[str]]]:
+    """Return exact-hostname -> ``(v4_list, v6_list)`` SafeSearch VIP mappings."""
+    mapping: dict[str, tuple[list[str], list[str]]] = {
+        "encrypted.google.com": ([SAFESEARCH_GOOGLE_V4], [SAFESEARCH_GOOGLE_V6]),
+    }
+    google_addrs = ([SAFESEARCH_GOOGLE_V4], [SAFESEARCH_GOOGLE_V6])
+    for d in GOOGLE_SEARCH_DOMAINS:
+        for prefix in ("", "www.", "images.", "video."):
+            mapping.setdefault(prefix + d, google_addrs)
+    if extra_ips:
+        for target, hosts in SAFESEARCH_EXTRA_TARGETS.items():
+            addrs = extra_ips.get(target)
+            if not addrs:
+                continue
+            v4 = [ip for ip in addrs[0] if _is_safe_config_token(ip)]
+            v6 = [ip for ip in addrs[1] if _is_safe_config_token(ip)]
+            if v4 or v6:
+                for host in hosts:
+                    mapping[host] = (v4, v6)
+    return mapping
+
 
 # ---------------------------------------------------------------------------
 # Parsing: hosts-format and AdBlock-Plus-format -> a flat domain set
@@ -505,8 +603,60 @@ def _is_safe_config_token(value: str) -> bool:
         and "\r" not in value and not any(c.isspace() for c in value)
 
 
+def render_safesearch_lines(
+    extra_ips: Optional[dict[str, tuple[list[str], list[str]]]] = None,
+) -> list[str]:
+    """Render dnsmasq DoH/Private-Relay blocks and forced SafeSearch records."""
+    lines = ["# SafeSearch & Secure-DNS bypass protection."]
+    for dom in DOH_NXDOMAIN_DOMAINS:
+        lines.append(f"address=/{dom}/")
+    for dom in DOH_BLOCK_DOMAINS:
+        lines.append(f"address=/{dom}/0.0.0.0")
+    for host, (v4_list, v6_list) in build_safesearch_host_map(extra_ips).items():
+        if not _is_safe_config_token(host):
+            continue
+        if v4_list and v6_list:
+            lines.append(f"host-record={host},{v4_list[0]},{v6_list[0]}")
+            for ip4 in v4_list[1:]:
+                lines.append(f"host-record={host},{ip4}")
+            for ip6 in v6_list[1:]:
+                lines.append(f"host-record={host},{ip6}")
+        else:
+            for ip4 in v4_list:
+                lines.append(f"host-record={host},{ip4}")
+            for ip6 in v6_list:
+                lines.append(f"host-record={host},{ip6}")
+    return lines
+
+
+def _override_gateway_upstreams(text: str, disable_defaults: bool) -> str:
+    """Toggle default ``server=`` / ``all-servers`` lines in ``quota-gateway.conf``.
+
+    When a global DNS preset/override (such as ``1.1.1.3``) is active, default
+    ``all-servers`` / ``server=1.1.1.1`` / ``server=8.8.8.8`` entries would race
+    against it and return unfiltered search/adult results.
+    """
+    out: list[str] = []
+    for line in text.splitlines():
+        if disable_defaults:
+            stripped = line.strip()
+            if (not stripped.startswith("#")
+                    and (stripped == "all-servers"
+                         or stripped.startswith("all-servers ")
+                         or stripped.startswith("server="))):
+                out.append(f"{_GW_OVERRIDE_PREFIX}{line}")
+                continue
+        elif line.startswith(_GW_OVERRIDE_PREFIX):
+            out.append(line[len(_GW_OVERRIDE_PREFIX):])
+            continue
+        out.append(line)
+    return ("\n".join(out) + "\n") if text.endswith("\n") or out else ""
+
+
 def render_rules(rules: Iterable[Any], dns_servers: Iterable[tuple[str, Optional[int], str]],
-                 device_ids_by_user: dict[int, list[int]]) -> str:
+                 device_ids_by_user: dict[int, list[int]],
+                 safe_search: bool = False,
+                 safesearch_ips: Optional[dict[str, tuple[list[str], list[str]]]] = None) -> str:
     """Render domain rules (block/allow/redirect) + per-client DNS-server
     overrides into one dnsmasq config file.
 
@@ -528,6 +678,8 @@ def render_rules(rules: Iterable[Any], dns_servers: Iterable[tuple[str, Optional
         "# Quota Manager — generated, do not edit by hand.",
         "# Domain rules (block/allow/redirect) + per-client DNS-server overrides.",
     ]
+    if safe_search:
+        lines.extend(render_safesearch_lines(safesearch_ips))
 
     ordered = sorted(
         rules,
@@ -726,6 +878,7 @@ class DnsRuleManager:
     rules_file: str = "quota-domains.conf"
     schedule_file: str = "quota-schedule.conf"
     exempt_file: str = "quota-exempt.conf"
+    gateway_file: str = "quota-gateway.conf"
     reload_dnsmasq: bool = True
 
     def _write_if_changed(self, path: Path, content: str) -> bool:
@@ -748,12 +901,18 @@ class DnsRuleManager:
               device_ids_by_user: dict[int, list[int]],
               static_leases: Optional[dict[str, str]] = None,
               schedule_sites: Optional[Iterable[str]] = None,
-              exempt_sites: Optional[Iterable[str]] = None) -> bool:
+              exempt_sites: Optional[Iterable[str]] = None,
+              safe_search: bool = False,
+              safesearch_ips: Optional[dict[str, tuple[list[str], list[str]]]] = None) -> bool:
         """Render + write the files. Reloads dnsmasq only if a file's
         content actually changed. Returns True if a reload was triggered.
         ``schedule_sites`` / ``exempt_sites`` None leaves its file untouched."""
+        dns_list = list(dns_servers)
         tags_text = render_tags(devices, static_leases=static_leases)
-        rules_text = render_rules(rules, dns_servers, device_ids_by_user)
+        rules_text = render_rules(
+            rules, dns_list, device_ids_by_user,
+            safe_search=safe_search, safesearch_ips=safesearch_ips,
+        )
 
         tags_path = Path(self.conf_dir) / self.tags_file
         rules_path = Path(self.conf_dir) / self.rules_file
@@ -764,6 +923,16 @@ class DnsRuleManager:
         if exempt_sites is not None:
             files.append((Path(self.conf_dir) / self.exempt_file,
                           render_exempt_sites(exempt_sites)))
+        gw_path = Path(self.conf_dir) / self.gateway_file
+        has_global_dns = any(
+            scope == SCOPE_GLOBAL and ip and _is_safe_config_token(ip)
+            for scope, _sid, ip in dns_list
+        )
+        gw_current = self._read(gw_path)
+        if gw_current is not None:
+            gw_updated = _override_gateway_upstreams(gw_current, has_global_dns)
+            if gw_updated != gw_current:
+                files.append((gw_path, gw_updated))
         previous = {path: self._read(path) for path, _ in files}
         changed = False
         for path, text in files:

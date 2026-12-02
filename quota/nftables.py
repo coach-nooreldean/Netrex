@@ -79,6 +79,23 @@ FAMILY = "inet"
 #: match ARP frames).
 ARP_TABLE = "quota_arp_lock"
 
+#: Public DNS-over-HTTPS / DNS-over-TLS resolver IPs blocked from LAN forwarding
+#: while ``set_doh_guard(True)`` is active so browsers fall back to gateway DNS.
+DOH_GUARD_V4: tuple[str, ...] = (
+    "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3",
+    "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+    "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15",
+)
+DOH_GUARD_V6: tuple[str, ...] = (
+    "2606:4700:4700::1111", "2606:4700:4700::1001",
+    "2606:4700:4700::1112", "2606:4700:4700::1002",
+    "2606:4700:4700::1113", "2606:4700:4700::1003",
+    "2001:4860:4860::8888", "2001:4860:4860::8844",
+    "2620:fe::fe", "2620:fe::9",
+    "2620:119:35::35", "2620:119:53::53",
+    "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff",
+)
+
 
 def _default_run_command(argv: list[str]) -> tuple[int, str]:
     import subprocess
@@ -323,6 +340,9 @@ class NftablesEngine:
         #: bound for the internet with ICMPv6 "no route", so apps fall back to
         #: IPv4 instantly instead of stalling on a black-holed default route.
         self._ipv6_wan_active: bool | None = None
+        #: Drop DoT (port 853) + known public DoH resolver port 443 in forward
+        #: when global SafeSearch/adult blocking requires client DNS compliance.
+        self._doh_guard_active: bool | None = None
         #: MACs most recently programmed into the kernel `blocked_macs` set
         #: (lease-less / static-IP devices are cut by ethernet address — see
         #: :meth:`_sync_blocked_macs`).
@@ -381,6 +401,7 @@ class NftablesEngine:
         self._last_allow4 = set()
         self._last_allow6 = set()
         self._ipv6_wan_active = None
+        self._doh_guard_active = None
         self._run(["add", "table", f"{FAMILY} {self.table}"])
         self._run(["flush", "table", f"{FAMILY} {self.table}"])
         self._run(["add", "chain", f"{FAMILY} {self.table} forward",
@@ -418,6 +439,11 @@ class NftablesEngine:
         self._run(["add", "rule", f"{FAMILY} {self.table} forward",
                    "meta nfproto ipv6 jump v6gate"])
         self.set_ipv6_wan(False)
+        # DoT/DoH guard chain (empty until global SafeSearch/adult filter turns it on).
+        self._run(["add", "chain", f"{FAMILY} {self.table} dns_guard"])
+        self._run(["add", "rule", f"{FAMILY} {self.table} forward",
+                   "jump dns_guard"])
+        self.set_doh_guard(False)
         # Clamp TCP MSS to Path MTU on forwarded traffic BEFORE early accepts
         # so exempt traffic (WhatsApp/Snapchat) over PPPoE also avoids PMTU stalls.
         self._run_best_effort(["add", "rule", f"{FAMILY} {self.table} forward",
@@ -580,6 +606,38 @@ class NftablesEngine:
     def ipv6_wan_active(self) -> bool | None:
         """Last IPv6-WAN verdict pushed to the kernel (None = never)."""
         return self._ipv6_wan_active
+
+    def set_doh_guard(self, active: bool) -> None:
+        """Enable or disable LAN DoT (853) + public DoH (443) drops."""
+        if not self.available:
+            return
+        active = bool(active)
+        if active == self._doh_guard_active:
+            return
+        self._doh_guard_active = None
+        if not self._run(["flush", "chain", f"{FAMILY} {self.table} dns_guard"]):
+            return
+        if active:
+            v4_set = "{ " + ", ".join(DOH_GUARD_V4) + " }"
+            v6_set = "{ " + ", ".join(DOH_GUARD_V6) + " }"
+            rules = (
+                "tcp dport 853 drop",
+                "udp dport 853 drop",
+                f"ip daddr {v4_set} tcp dport 443 drop",
+                f"ip daddr {v4_set} udp dport 443 drop",
+                f"ip6 daddr {v6_set} tcp dport 443 drop",
+                f"ip6 daddr {v6_set} udp dport 443 drop",
+            )
+            for rule in rules:
+                if not self._run(["add", "rule", f"{FAMILY} {self.table} dns_guard", rule]):
+                    return
+        self._doh_guard_active = active
+        log.info("nftables: client DoH/DoT bypass guard %s", "on" if active else "off")
+
+    @property
+    def doh_guard_active(self) -> bool | None:
+        """Last DoH/DoT guard state pushed to the kernel (None = never)."""
+        return self._doh_guard_active
 
     def _sync_enforcement_sets(
         self, desired: dict[str, tuple[list[str], list[str] | None]],

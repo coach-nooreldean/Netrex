@@ -330,6 +330,8 @@ class Gateway:
         self._warm_site_sig: tuple[tuple[str, ...], tuple[str, ...]] | None = None
         self._warm_site_ts: float = 0.0
         self._warm_site_task: asyncio.Task | None = None
+        self._safesearch_extra_ips: dict[str, tuple[list[str], list[str]]] = {}
+        self._safesearch_extra_ts: float = 0.0
         #: VPN-share policy routing (quota.vpnshare.VpnShareManager); None
         #: when cfg.vpn_share.enabled is false. Reconciles the client-subnet
         #: routing into the box's tunnel + the engine's gateway-meter
@@ -2418,9 +2420,13 @@ class Gateway:
                 # Cloudflare Family DNS (1.1.1.3 / 1.0.0.3) for live adult blocking
                 # and mandatory SafeSearch enforcement across all search engines.
                 porn_state = await self.database.get_preset_state("porn")
-                if porn_state and porn_state.get("enabled"):
-                    p_scope = porn_state.get("scope", _db.DNS_SCOPE_GLOBAL)
-                    p_sid = porn_state.get("scope_id")
+                porn_enabled = bool(porn_state and porn_state.get("enabled"))
+                p_scope = (
+                    porn_state.get("scope", _db.DNS_SCOPE_GLOBAL)
+                    if porn_enabled else ""
+                )
+                p_sid = porn_state.get("scope_id") if porn_enabled else None
+                if porn_enabled:
                     dns_servers.append((p_scope, p_sid, "1.1.1.3"))
                     dns_servers.append((p_scope, p_sid, "1.0.0.3"))
                 for user in users.values():
@@ -2436,16 +2442,40 @@ class Gateway:
                 exempt_sites = await self.service.exempt_sites()
                 self._exempt_sites = clean_domain_set(exempt_sites)
                 self._schedule_sites = clean_domain_set(schedule_sites)
+                extra_ips = (
+                    await self._get_safesearch_extra_ips()
+                    if porn_enabled else {}
+                )
+                safe_global = porn_enabled and p_scope == _db.DNS_SCOPE_GLOBAL
                 await asyncio.to_thread(
                     manager.apply, devices, rules, dns_servers, device_ids_by_user,
-                    static_map, schedule_sites, exempt_sites)
+                    static_map, schedule_sites, exempt_sites,
+                    safe_global, extra_ips or None)
+                set_doh = getattr(self.engine, "set_doh_guard", None)
+                if set_doh is not None:
+                    await asyncio.to_thread(set_doh, safe_global)
                 watched = self._exempt_sites | self._schedule_sites
                 await self._sync_scoped_dns(
-                    devices, rules, static_map, porn_state, watched)
+                    devices, rules, static_map, porn_state, watched, extra_ips)
                 self._maybe_schedule_warm_sites(
                     sorted(self._exempt_sites), sorted(self._schedule_sites))
         except Exception:  # noqa: BLE001
             log.exception("failed to sync DNS filtering rules")
+
+    async def _get_safesearch_extra_ips(self) -> dict[str, tuple[list[str], list[str]]]:
+        """Resolve dynamic SafeSearch target IPs (Bing, DuckDuckGo, Brave, Yandex)."""
+        now = time.monotonic()
+        if (self._safesearch_extra_ips
+                and (now - self._safesearch_extra_ts) < self.SITE_WARM_INTERVAL):
+            return self._safesearch_extra_ips
+        targets = list(_dns_rules.SAFESEARCH_EXTRA_TARGETS)
+        resolved = await asyncio.to_thread(self._resolve_hosts, targets)
+        if resolved:
+            self._safesearch_extra_ips = resolved
+            self._safesearch_extra_ts = now
+        elif not self._safesearch_extra_ips:
+            self._safesearch_extra_ts = now
+        return self._safesearch_extra_ips
 
     def _on_scoped_exempt_ips(
         self, qname: str, ips4: list[str], ips6: list[str]
@@ -2569,6 +2599,7 @@ class Gateway:
         static_map: dict[str, tuple[str, str]],
         porn_state: dict[str, Any] | None,
         watched_domains: Optional[set[str]] = None,
+        safesearch_extra_ips: Optional[dict[str, tuple[list[str], list[str]]]] = None,
     ) -> None:
         """Keep the in-process scoped DNS filter and nftables redirect synced."""
         if self.scoped_dns is None:
@@ -2590,29 +2621,49 @@ class Gateway:
                       for d in devices if d.mac}
         dev_by_ip = {ip: dev_by_mac[mac]
                      for ip, mac in ip_map.items() if mac in dev_by_mac}
-        bypass_ip = ("1.1.1.3"
-                     if porn_state and porn_state.get("enabled")
-                     else "1.1.1.1")
+        porn_enabled = bool(porn_state and porn_state.get("enabled"))
+        p_scope = (
+            porn_state.get("scope", _db.DNS_SCOPE_GLOBAL)
+            if porn_enabled else ""
+        )
+        p_sid = porn_state.get("scope_id") if porn_enabled else None
+        bypass_ip = "1.1.1.3" if porn_enabled else "1.1.1.1"
         domains = (
             watched_domains
             if watched_domains is not None
             else (self._exempt_sites | self._schedule_sites)
         )
+        safesearch_hosts = (
+            _dns_rules.build_safesearch_host_map(safesearch_extra_ips)
+            if porn_enabled else {}
+        )
+        ss_users: set[int] = (
+            {int(p_sid)} if porn_enabled and p_scope == _db.DNS_SCOPE_USER and p_sid is not None
+            else set()
+        )
+        ss_devs: set[int] = (
+            {int(p_sid)} if porn_enabled and p_scope == _db.DNS_SCOPE_DEVICE and p_sid is not None
+            else set()
+        )
         self.scoped_dns.update_state(
             rules, dev_by_ip,
             bypass_upstream=(bypass_ip, 53),
             exempt_domains=domains,
+            safesearch_hosts=safesearch_hosts,
+            doh_block_domains=_dns_rules.DOH_BLOCK_DOMAINS if porn_enabled else (),
+            doh_nxdomain_domains=_dns_rules.DOH_NXDOMAIN_DOMAINS if porn_enabled else (),
+            safesearch_scope=(porn_enabled and p_scope == _db.DNS_SCOPE_GLOBAL, ss_users, ss_devs),
         )
         scoped_users = {
             r.scope_id for r in rules
             if getattr(r, "enabled", True)
             and r.scope == _db.DNS_SCOPE_USER and r.scope_id is not None
-        }
+        } | ss_users
         scoped_devs = {
             r.scope_id for r in rules
             if getattr(r, "enabled", True)
             and r.scope == _db.DNS_SCOPE_DEVICE and r.scope_id is not None
-        }
+        } | ss_devs
         target_ips = [
             ip for ip, (did, uid) in dev_by_ip.items()
             if did in scoped_devs or (uid is not None and uid in scoped_users)
